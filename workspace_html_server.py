@@ -25,6 +25,15 @@ STATIC_SUFFIXES = {
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico",
     ".woff", ".woff2", ".ttf", ".otf", ".map", ".csv",
 }
+# MIME types that are text and should be labeled UTF-8. Python's
+# SimpleHTTPRequestHandler otherwise sends "text/html" with no charset,
+# and browsers then fall back to Windows-1252 — which garbles UTF-8 CJK.
+_CHARSET_EXPLICIT_TYPES = {
+    "application/javascript",
+    "application/json",
+    "application/xml",
+    "image/svg+xml",
+}
 
 
 @dataclass(frozen=True)
@@ -40,6 +49,18 @@ class HtmlEntry:
     @property
     def size_text(self) -> str:
         return _format_size(self.size)
+
+
+def with_utf8_charset(content_type: str) -> str:
+    """Append charset=utf-8 to text-like MIME types that lack one."""
+    if not content_type:
+        return content_type
+    if "charset=" in content_type.lower():
+        return content_type
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    if media_type.startswith("text/") or media_type in _CHARSET_EXPLICIT_TYPES:
+        return f"{content_type}; charset=utf-8"
+    return content_type
 
 
 def _format_size(size: int) -> str:
@@ -260,6 +281,17 @@ class WorkspaceHtmlHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, fmt: str, *args: object) -> None:
         sys.stderr.write("[workspace-html] " + fmt % args + "\n")
 
+    def end_headers(self) -> None:
+        # Keep served reports isolated even when a report contains active HTML.
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+        super().end_headers()
+
+    def guess_type(self, path: str) -> str:
+        return with_utf8_charset(super().guess_type(path))
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/":
@@ -352,7 +384,7 @@ def serve(root: Path, host: str, port: int, scan_interval: float) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Serve a searchable HTML index for a workspace directory.")
     parser.add_argument("--root", default="/workspace", help="directory to expose read-only")
-    parser.add_argument("--host", default="0.0.0.0", help="bind host")
+    parser.add_argument("--host", default="127.0.0.1", help="bind host (use 0.0.0.0 only behind a trusted network boundary)")
     parser.add_argument("--port", type=int, default=8001, help="bind port")
     parser.add_argument("--scan-interval", type=float, default=60.0, help="seconds between background rescans")
     return parser.parse_args(argv)

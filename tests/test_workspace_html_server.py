@@ -10,6 +10,24 @@ from pathlib import Path
 import workspace_html_server as server
 
 
+class CharsetTests(unittest.TestCase):
+    def test_adds_utf8_to_text_types(self) -> None:
+        self.assertEqual(server.with_utf8_charset("text/html"), "text/html; charset=utf-8")
+        self.assertEqual(server.with_utf8_charset("text/css"), "text/css; charset=utf-8")
+        self.assertEqual(server.with_utf8_charset("text/plain"), "text/plain; charset=utf-8")
+        self.assertEqual(server.with_utf8_charset("application/json"), "application/json; charset=utf-8")
+        self.assertEqual(server.with_utf8_charset("image/svg+xml"), "image/svg+xml; charset=utf-8")
+
+    def test_leaves_binary_and_existing_charset_alone(self) -> None:
+        self.assertEqual(server.with_utf8_charset("image/png"), "image/png")
+        self.assertEqual(server.with_utf8_charset("font/woff2"), "font/woff2")
+        self.assertEqual(
+            server.with_utf8_charset("text/html; charset=utf-8"),
+            "text/html; charset=utf-8",
+        )
+        self.assertEqual(server.with_utf8_charset(""), "")
+
+
 class ScanTests(unittest.TestCase):
     def test_scan_finds_nested_html_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -53,8 +71,9 @@ class HttpTests(unittest.TestCase):
     def test_index_and_file_routes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            (root / "report.html").write_text("<h1>report</h1>", encoding="utf-8")
+            (root / "report.html").write_text("<title>精度报告</title><h1>report</h1>", encoding="utf-8")
             (root / "style.css").write_text("body{}", encoding="utf-8")
+            (root / "icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
             (root / "secret.bin").write_bytes(b"secret")
 
             index = server.HtmlIndex(root)
@@ -75,11 +94,21 @@ class HttpTests(unittest.TestCase):
                 conn.request("GET", "/files/report.html")
                 resp = conn.getresponse()
                 self.assertEqual(resp.status, 200)
-                self.assertIn("report", resp.read().decode("utf-8"))
+                self.assertEqual(resp.getheader("Content-type"), "text/html; charset=utf-8")
+                body = resp.read()
+                self.assertIn("report", body.decode("utf-8"))
+                self.assertIn("精度报告", body.decode("utf-8"))
 
                 conn.request("GET", "/files/style.css")
                 resp = conn.getresponse()
                 self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.getheader("Content-type"), "text/css; charset=utf-8")
+                resp.read()
+
+                conn.request("GET", "/files/icon.png")
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.getheader("Content-type"), "image/png")
                 resp.read()
 
                 conn.request("GET", "/files/secret.bin")

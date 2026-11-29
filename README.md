@@ -66,4 +66,4 @@ systemctl --user restart workspace-html.service
 
 ## Security
 
-This service exposes files under `/workspace` that match the allowed static suffix list. It binds to `0.0.0.0` by default for convenience, so restrict access with firewall/security-group rules if needed.
+This service exposes files under `/workspace` that match the allowed static suffix list. It binds to `127.0.0.1` by default, so it is reachable from the local machine only. Keep that default when reports may contain untrusted HTML. If remote access is required, put it behind an authenticated HTTPS reverse proxy or a private tunnel; do not expose the Python server directly. The server never invokes files or shells, rejects path traversal, and serves only the allowlisted static suffixes. Responses include browser isolation headers (CSP, `nosniff`, frame and referrer protection).
