@@ -375,62 +375,99 @@ impl DeepSeekClient {
             .map_err(|e| format!("写入临时配置失败: {e}"))?;
 
         let url = format!("{}/chat/completions", self.base_url);
-        let mut cmd = Command::new("curl");
-        cmd.kill_on_drop(true)
-            .arg("-sS")
-            .arg("--proto")
-            .arg("=http,https")
-            .arg("--connect-timeout")
-            .arg("10")
-            .arg("--max-time")
-            .arg("60")
-            .arg("-K")
-            .arg(cfg_file.path())
-            .arg("-H")
-            .arg("Content-Type: application/json")
-            .arg("-X")
-            .arg("POST")
-            .arg("--data-binary")
-            .arg("@-")
-            .arg("-w")
-            .arg("\n%{http_code}")
-            .arg("--")
-            .arg(&url)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("启动 curl 请求失败: {e}"))?;
+        let mut last_err = String::new();
+        let mut resp_body_owned = String::new();
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&body_bytes).await;
-            let _ = stdin.shutdown().await;
-        }
+        for attempt in 0..3u8 {
+            if attempt > 0 {
+                let backoff_ms = if attempt == 1 { 600 } else { 1500 };
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            }
+            let mut cmd = Command::new("curl");
+            cmd.kill_on_drop(true)
+                .arg("-sS")
+                .arg("--proto")
+                .arg("=http,https")
+                .arg("--connect-timeout")
+                .arg("12")
+                .arg("--max-time")
+                .arg("60")
+                .arg("-K")
+                .arg(cfg_file.path())
+                .arg("-H")
+                .arg("Content-Type: application/json")
+                .arg("-X")
+                .arg("POST")
+                .arg("--data-binary")
+                .arg("@-")
+                .arg("-w")
+                .arg("\n%{http_code}")
+                .arg("--")
+                .arg(&url)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => return Err(format!("启动 curl 请求失败: {e}")),
+            };
 
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("等待 LLM 响应失败: {e}"))?;
-        drop(cfg_file);
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&body_bytes).await;
+                let _ = stdin.shutdown().await;
+            }
 
-        if !output.status.success() {
-            let err_txt = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("LLM 网络请求失败: {}", err_txt.trim()));
-        }
+            let output = match child.wait_with_output().await {
+                Ok(o) => o,
+                Err(e) => {
+                    last_err = format!("等待 LLM 响应失败: {e}");
+                    continue;
+                }
+            };
 
-        let raw_stdout = String::from_utf8_lossy(&output.stdout);
-        let (resp_body, status_str) = raw_stdout
-            .rsplit_once('\n')
-            .unwrap_or((raw_stdout.as_ref(), "000"));
-        let status_code: u16 = status_str.trim().parse().unwrap_or(0);
+            if !output.status.success() {
+                let err_txt = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let code = output.status.code().unwrap_or(-1);
+                last_err = format!("LLM 网络请求失败: {err_txt}");
+                // Retry transient DNS/connect/TLS/timeout errors (curl codes 6,7,28,35,52,56)
+                if matches!(code, 6 | 7 | 28 | 35 | 52 | 56) && attempt < 2 {
+                    warn!("transient curl error (attempt {}): {last_err}", attempt + 1);
+                    continue;
+                }
+                drop(cfg_file);
+                return Err(last_err);
+            }
 
-        if !(200..300).contains(&status_code) {
+            let raw_stdout = String::from_utf8_lossy(&output.stdout);
+            let (resp_body, status_str) = raw_stdout
+                .rsplit_once('\n')
+                .unwrap_or((raw_stdout.as_ref(), "000"));
+            let status_code: u16 = status_str.trim().parse().unwrap_or(0);
+
+            if (200..300).contains(&status_code) {
+                resp_body_owned = resp_body.to_string();
+                break;
+            }
+
             let preview: String = resp_body.chars().take(240).collect();
-            return Err(format!("LLM 接口返回 HTTP {status_code}: {preview}"));
+            last_err = format!("LLM 接口返回 HTTP {status_code}: {preview}");
+            if matches!(status_code, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
+                warn!("transient LLM HTTP {status_code} (attempt {}), retrying", attempt + 1);
+                continue;
+            }
+            drop(cfg_file);
+            return Err(last_err);
+        }
+        drop(cfg_file);
+        if resp_body_owned.is_empty() {
+            return Err(if last_err.is_empty() {
+                "LLM 请求失败".to_string()
+            } else {
+                last_err
+            });
         }
 
-        let parsed: ApiResponse = serde_json::from_str(resp_body)
+        let parsed: ApiResponse = serde_json::from_str(&resp_body_owned)
             .map_err(|e| format!("解析 LLM 响应 JSON 失败: {e}"))?;
         let Some(choice) = parsed.choices.into_iter().next() else {
             return Err("LLM 返回了空的 choices".to_string());

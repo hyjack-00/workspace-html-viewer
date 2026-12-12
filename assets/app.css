@@ -647,6 +647,7 @@ mark {
 
 @media (max-width: 720px) {
   body { padding: 12px; }
-  .file-row { grid-template-columns: minmax(0, 1fr) 74px; }
+  .file-row { grid-template-columns: minmax(0, 1fr) auto 74px; }
+  .file-actions { opacity: 1; }
   .file-mtime, .folder-mtime { display: none; }
 }

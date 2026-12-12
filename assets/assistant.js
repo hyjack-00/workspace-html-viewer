@@ -9,9 +9,17 @@
     history: [], // [{role, content}]
     activePolls: new Set(),
     restoreSeq: 0,
+    activeAbort: null,
+    restorePromise: null,
   };
 
+  function isNearBottom() {
+    if (!messagesEl) return true;
+    return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80;
+  }
+
   function renderStage2Outcome(job, metaRow, bubbleEl, pushToHistory) {
+    const shouldScroll = isNearBottom();
     metaRow.textContent = "";
     if (job.status === "done") {
       if (job.needs_update && job.updated_answer) {
@@ -39,7 +47,7 @@
             content: `[后台核查补充] ${job.updated_answer}`,
           });
         }
-        scrollMessagesToBottom();
+        if (shouldScroll) scrollMessagesToBottom();
       } else {
         const okSpan = document.createElement("span");
         okSpan.textContent = job.summary_note
@@ -55,77 +63,95 @@
       metaRow.appendChild(muted);
     } else {
       const muted = document.createElement("span");
-      muted.textContent = "后台核查未完成（已保留初步结论）";
+      muted.textContent = job.error
+        ? `后台核查未完成（${job.error}，已保留初步结论）`
+        : "后台核查未完成（已保留初步结论）";
       metaRow.appendChild(muted);
     }
   }
 
+  function abortInFlightStage1() {
+    if (state.activeAbort) {
+      try {
+        state.activeAbort.abort();
+      } catch (_e) {}
+      state.activeAbort = null;
+    }
+    state.busy = false;
+    if (sendBtnEl) sendBtnEl.disabled = false;
+  }
+
   async function restoreSession() {
     const seq = ++state.restoreSeq;
+    abortInFlightStage1();
     state.conversationId = null;
     state.history = [];
     state.activePolls.clear();
     if (!messagesEl) return false;
     messagesEl.textContent = "";
 
-    try {
-      const qs = state.htmlPath
-        ? `?html_path=${encodeURIComponent(state.htmlPath)}`
-        : "";
-      const res = await fetch(`/api/agent/history${qs}`, { cache: "no-store" });
-      if (seq !== state.restoreSeq) return false;
-      if (res.ok) {
-        const data = await res.json();
+    const p = (async () => {
+      try {
+        const qs = state.htmlPath
+          ? `?html_path=${encodeURIComponent(state.htmlPath)}`
+          : "";
+        const res = await fetch(`/api/agent/history${qs}`, { cache: "no-store" });
         if (seq !== state.restoreSeq) return false;
-        if (data && Array.isArray(data.messages) && data.messages.length > 0) {
-          state.conversationId = data.conversation_id || null;
-          for (const turn of data.messages) {
-            if (turn.role === "user") {
-              appendUserBubble(turn.content);
-              state.history.push({ role: "user", content: turn.content });
-            } else {
-              const bubble = document.createElement("div");
-              bubble.className = "ai-msg ai-msg-assistant";
-              bubble.appendChild(renderSafeMarkdown(turn.content));
-              state.history.push({ role: "assistant", content: turn.content });
-
-              const metaRow = document.createElement("div");
-              metaRow.className = "ai-stage-meta";
-              const sec = ((turn.stage1_ms || 0) / 1000).toFixed(1);
-
-              if (turn.job && turn.job.status === "running" && turn.job_id) {
-                const dot = document.createElement("span");
-                dot.className = "ai-pulse";
-                const txt = document.createElement("span");
-                txt.textContent = `速读 ${sec}s · 后台核对仓库中…`;
-                metaRow.appendChild(dot);
-                metaRow.appendChild(txt);
-                bubble.appendChild(metaRow);
-                messagesEl.appendChild(bubble);
-                pollStage2(turn.job_id, metaRow, bubble);
-              } else if (turn.job) {
-                bubble.appendChild(metaRow);
-                messagesEl.appendChild(bubble);
-                renderStage2Outcome(turn.job, metaRow, bubble, true);
+        if (res.ok) {
+          const data = await res.json();
+          if (seq !== state.restoreSeq) return false;
+          if (data && Array.isArray(data.messages) && data.messages.length > 0) {
+            state.conversationId = data.conversation_id || null;
+            for (const turn of data.messages) {
+              if (turn.role === "user") {
+                appendUserBubble(turn.content);
+                state.history.push({ role: "user", content: turn.content });
               } else {
-                const txt = document.createElement("span");
-                txt.textContent = `速读 ${sec}s`;
-                metaRow.appendChild(txt);
-                bubble.appendChild(metaRow);
-                messagesEl.appendChild(bubble);
+                const bubble = document.createElement("div");
+                bubble.className = "ai-msg ai-msg-assistant";
+                bubble.appendChild(renderSafeMarkdown(turn.content));
+                state.history.push({ role: "assistant", content: turn.content });
+
+                const metaRow = document.createElement("div");
+                metaRow.className = "ai-stage-meta";
+                const sec = ((turn.stage1_ms || 0) / 1000).toFixed(1);
+
+                if (turn.job && turn.job.status === "running" && turn.job_id) {
+                  const dot = document.createElement("span");
+                  dot.className = "ai-pulse";
+                  const txt = document.createElement("span");
+                  txt.textContent = `速读 ${sec}s · 后台核对仓库中…`;
+                  metaRow.appendChild(dot);
+                  metaRow.appendChild(txt);
+                  bubble.appendChild(metaRow);
+                  messagesEl.appendChild(bubble);
+                  pollStage2(turn.job_id, metaRow, bubble);
+                } else if (turn.job) {
+                  bubble.appendChild(metaRow);
+                  messagesEl.appendChild(bubble);
+                  renderStage2Outcome(turn.job, metaRow, bubble, true);
+                } else {
+                  const txt = document.createElement("span");
+                  txt.textContent = `速读 ${sec}s`;
+                  metaRow.appendChild(txt);
+                  bubble.appendChild(metaRow);
+                  messagesEl.appendChild(bubble);
+                }
               }
             }
+            scrollMessagesToBottom();
+            return true;
           }
-          scrollMessagesToBottom();
-          return true;
         }
-      }
-    } catch (_e) {}
+      } catch (_e) {}
 
-    if (seq === state.restoreSeq) {
-      messagesEl.appendChild(buildWelcomeCard());
-    }
-    return false;
+      if (seq === state.restoreSeq) {
+        messagesEl.appendChild(buildWelcomeCard());
+      }
+      return false;
+    })();
+    state.restorePromise = p;
+    return p;
   }
 
   let fabEl = null;
@@ -141,7 +167,7 @@
   }
 
   function appendInlineMarkdown(parent, text) {
-    const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+    const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\((?:https?:\/\/|\/)[^)\s]+\))/g;
     let last = 0;
     let m;
     while ((m = tokenRe.exec(text)) !== null) {
@@ -157,6 +183,20 @@
         const code = document.createElement("code");
         code.textContent = tok.slice(1, -1);
         parent.appendChild(code);
+      } else if (tok.startsWith("[")) {
+        const mid = tok.indexOf("](");
+        if (mid > 0) {
+          const label = tok.slice(1, mid);
+          const url = tok.slice(mid + 2, -1);
+          const a = document.createElement("a");
+          a.textContent = label;
+          a.href = url;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          parent.appendChild(a);
+        } else {
+          parent.appendChild(document.createTextNode(tok));
+        }
       }
       last = m.index + tok.length;
     }
@@ -165,37 +205,121 @@
     }
   }
 
+  function splitTableRow(line) {
+    return line
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((c) => c.trim());
+  }
+
   function renderSafeMarkdown(text) {
     const wrap = document.createElement("div");
     wrap.className = "ai-md";
     const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
-    let ul = null;
+    let listEl = null;
+    let listTag = null;
+    let inCode = false;
+    let codeLines = [];
 
     const flushList = () => {
-      if (ul) {
-        wrap.appendChild(ul);
-        ul = null;
+      if (listEl) {
+        wrap.appendChild(listEl);
+        listEl = null;
+        listTag = null;
       }
     };
 
-    for (const rawLine of lines) {
+    const flushCode = () => {
+      if (codeLines.length > 0) {
+        const pre = document.createElement("pre");
+        const code = document.createElement("code");
+        code.textContent = codeLines.join("\n");
+        pre.appendChild(code);
+        wrap.appendChild(pre);
+        codeLines = [];
+      }
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const rawLine = lines[i];
       const line = rawLine.trim();
+
+      if (line.startsWith("```")) {
+        flushList();
+        if (inCode) {
+          flushCode();
+          inCode = false;
+        } else {
+          inCode = true;
+          codeLines = [];
+        }
+        continue;
+      }
+      if (inCode) {
+        codeLines.push(rawLine);
+        continue;
+      }
       if (!line) {
         flushList();
         continue;
       }
-      if (/^#{1,4}\s+/.test(line)) {
+      // Pipe table detection (header + separator line)
+      if (
+        line.includes("|") &&
+        i + 1 < lines.length &&
+        /^\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1].trim())
+      ) {
+        flushList();
+        const tblWrap = document.createElement("div");
+        tblWrap.className = "ai-table-wrap";
+        const tbl = document.createElement("table");
+        const thead = document.createElement("thead");
+        const htr = document.createElement("tr");
+        for (const cell of splitTableRow(line)) {
+          const th = document.createElement("th");
+          appendInlineMarkdown(th, cell);
+          htr.appendChild(th);
+        }
+        thead.appendChild(htr);
+        tbl.appendChild(thead);
+        const tbody = document.createElement("tbody");
+        i += 2;
+        while (i < lines.length && lines[i].trim().includes("|")) {
+          const btr = document.createElement("tr");
+          for (const cell of splitTableRow(lines[i].trim())) {
+            const td = document.createElement("td");
+            appendInlineMarkdown(td, cell);
+            btr.appendChild(td);
+          }
+          tbody.appendChild(btr);
+          i++;
+        }
+        i -= 1;
+        tbl.appendChild(tbody);
+        tblWrap.appendChild(tbl);
+        wrap.appendChild(tblWrap);
+        continue;
+      }
+      if (/^#{1,6}\s+/.test(line)) {
         flushList();
         const h = document.createElement("h4");
-        appendInlineMarkdown(h, line.replace(/^#{1,4}\s+/, ""));
+        appendInlineMarkdown(h, line.replace(/^#{1,6}\s+/, ""));
         wrap.appendChild(h);
         continue;
       }
-      if (/^([-*•]|\d+\.)\s+/.test(line)) {
-        if (!ul) ul = document.createElement("ul");
+      const isOrdered = /^\d+\.\s+/.test(line);
+      const isBullet = /^[-*•]\s+/.test(line);
+      if (isOrdered || isBullet) {
+        const wantTag = isOrdered ? "ol" : "ul";
+        if (!listEl || listTag !== wantTag) {
+          flushList();
+          listEl = document.createElement(wantTag);
+          listTag = wantTag;
+        }
         const li = document.createElement("li");
         appendInlineMarkdown(li, line.replace(/^([-*•]|\d+\.)\s+/, ""));
-        ul.appendChild(li);
+        listEl.appendChild(li);
         continue;
       }
       flushList();
@@ -203,6 +327,7 @@
       appendInlineMarkdown(p, line);
       wrap.appendChild(p);
     }
+    flushCode();
     flushList();
     return wrap;
   }
@@ -237,6 +362,7 @@
 
   async function clearConversation() {
     state.restoreSeq += 1;
+    abortInFlightStage1();
     state.conversationId = null;
     state.history = [];
     state.activePolls.clear();
@@ -358,6 +484,15 @@
     metaRow.setAttribute("data-job-running", "1");
     let attempts = 0;
 
+    const finishStale = (msg) => {
+      state.activePolls.delete(jobId);
+      metaRow.removeAttribute("data-job-running");
+      metaRow.textContent = "";
+      const muted = document.createElement("span");
+      muted.textContent = msg;
+      metaRow.appendChild(muted);
+    };
+
     const tick = async () => {
       if (!state.activePolls.has(jobId)) return;
       attempts += 1;
@@ -365,25 +500,29 @@
         const res = await fetch(`/api/agent/job/${encodeURIComponent(jobId)}`, {
           cache: "no-store",
         });
-        if (!res.ok || !state.activePolls.has(jobId)) {
-          state.activePolls.delete(jobId);
-          metaRow.removeAttribute("data-job-running");
+        if (!state.activePolls.has(jobId)) return;
+        if (!res.ok) {
+          finishStale("后台核查状态已失效（已保留初步结论）");
           return;
         }
         const job = await res.json();
         if (!state.activePolls.has(jobId)) return;
-        if (job.status === "running" && attempts < 45) {
+        if (job.status === "running" && attempts < 100) {
           setTimeout(tick, 1600);
           return;
         }
         state.activePolls.delete(jobId);
         metaRow.removeAttribute("data-job-running");
-        renderStage2Outcome(job, metaRow, bubbleEl, true);
-      } catch (_err) {
-        if (attempts < 45 && state.activePolls.has(jobId)) {
-          setTimeout(tick, 2200);
+        if (job.status === "running") {
+          finishStale("后台核查等待超时（已保留初步结论）");
         } else {
-          state.activePolls.delete(jobId);
+          renderStage2Outcome(job, metaRow, bubbleEl, true);
+        }
+      } catch (_err) {
+        if (attempts < 100 && state.activePolls.has(jobId)) {
+          setTimeout(tick, 2200);
+        } else if (state.activePolls.has(jobId)) {
+          finishStale("后台核查连接中断（已保留初步结论）");
         }
       }
     };
@@ -413,12 +552,14 @@
 
     const reqSeq = state.restoreSeq;
     const historySnapshot = state.history.slice(-6);
-    state.history.push({ role: "user", content: q });
+    const controller = new AbortController();
+    state.activeAbort = controller;
 
     try {
       const res = await fetch("/api/agent/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-WHV-Request": "1" },
+        signal: controller.signal,
         body: JSON.stringify({
           conversation_id: state.conversationId,
           html_path: state.htmlPath,
@@ -441,6 +582,7 @@
           state.conversationId = data.conversation_id;
         }
         loadingBubble.appendChild(renderSafeMarkdown(data.stage1_answer));
+        state.history.push({ role: "user", content: q });
         state.history.push({ role: "assistant", content: data.stage1_answer });
 
         const metaRow = document.createElement("div");
@@ -464,15 +606,21 @@
         }
       }
     } catch (err) {
+      if (reqSeq !== state.restoreSeq || (err && err.name === "AbortError")) return;
       loadingBubble.textContent = "";
       const errBox = document.createElement("div");
       errBox.className = "ai-error";
       errBox.textContent = `网络错误: ${err && err.message ? err.message : err}`;
       loadingBubble.appendChild(errBox);
     } finally {
-      state.busy = false;
-      if (sendBtnEl) sendBtnEl.disabled = false;
-      scrollMessagesToBottom();
+      if (state.activeAbort === controller) {
+        state.activeAbort = null;
+      }
+      if (reqSeq === state.restoreSeq) {
+        state.busy = false;
+        if (sendBtnEl) sendBtnEl.disabled = false;
+        scrollMessagesToBottom();
+      }
     }
   }
 
@@ -560,6 +708,7 @@
     inputEl.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
+        if (state.busy || !inputEl.value.trim()) return;
         const v = inputEl.value;
         inputEl.value = "";
         sendQuestion(v);
@@ -572,6 +721,7 @@
     sendBtnEl.textContent = "发送";
     inputArea.addEventListener("submit", (e) => {
       e.preventDefault();
+      if (state.busy || !inputEl.value.trim()) return;
       const v = inputEl.value;
       inputEl.value = "";
       sendQuestion(v);
@@ -619,9 +769,16 @@
     if (rawLink) rawLink.href = fileUrl;
     const analyzeBtn = document.getElementById("viewerAnalyzeBtn");
     if (analyzeBtn) {
-      analyzeBtn.addEventListener("click", () => {
+      analyzeBtn.addEventListener("click", async () => {
+        if (state.htmlPath !== relPath) {
+          await window.WorkspaceAssistant.openForHtml(relPath, true);
+          return;
+        }
         setDrawerOpen(true);
-        if (state.history.length === 0) {
+        if (state.restorePromise) {
+          await state.restorePromise;
+        }
+        if (state.history.length === 0 && !state.busy) {
           sendQuestion("请帮我快速看懂这个网页报告：它是什么、核心结论是什么？");
         }
       });

@@ -241,7 +241,7 @@
       const e = top[i];
       const a = document.createElement("a");
       a.className = "recent-pill";
-      a.href = encodePathForHref(e.path);
+      a.href = "/view/" + e.path.split("/").map(encodeURIComponent).join("/");
       a.title = e.path;
 
       const name = document.createElement("span");
@@ -971,13 +971,7 @@
       const resp = await fetch("/api/summaries", { cache: "no-store" });
       if (!resp.ok) return;
       const data = await resp.json();
-      const next = data.summaries || {};
-      const prevCount = Object.keys(state.dirSummaries).length;
-      const nextCount = Object.keys(next).length;
-      state.dirSummaries = next;
-      if (nextCount !== prevCount && state.entries.length > 0) {
-        renderTree();
-      }
+      state.dirSummaries = data.summaries || {};
       if (data.running && !state.summaryTimer) {
         state.summaryTimer = setTimeout(() => {
           state.summaryTimer = null;

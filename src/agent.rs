@@ -195,7 +195,7 @@ pub struct AgentManager {
     jobs: RwLock<HashMap<String, AgentJob>>,
     dsh_sessions: RwLock<HashMap<String, String>>,
     conversations: RwLock<HashMap<String, PageConversation>>,
-    active_stage2: RwLock<HashMap<String, (String, tokio::task::AbortHandle)>>,
+    active_stage2: RwLock<HashMap<String, Vec<(String, tokio::task::AbortHandle)>>>,
     stage1_sem: Semaphore,
     stage2_sem: Semaphore,
     seq: AtomicU64,
@@ -303,17 +303,19 @@ impl AgentManager {
         }
     }
 
-    /// Cancel any in-flight Stage 2 job for this page so at most one Stage 2 runs per page.
+    /// Cancel all in-flight Stage 2 jobs for this page (used on conversation reset).
     fn cancel_active_stage2(&self, page_key: &str) {
         let prev = self.active_stage2.write().unwrap().remove(page_key);
-        if let Some((old_job_id, handle)) = prev {
-            handle.abort();
-            self.update_job(&old_job_id, |v| {
-                if v.status == "running" {
-                    v.status = "superseded".to_string();
-                    v.summary_note = "已合并到后续提问继续核查".to_string();
-                }
-            });
+        if let Some(entries) = prev {
+            for (old_job_id, handle) in entries {
+                handle.abort();
+                self.update_job(&old_job_id, |v| {
+                    if v.status == "running" {
+                        v.status = "superseded".to_string();
+                        v.summary_note = "对话已重置".to_string();
+                    }
+                });
+            }
         }
     }
 
@@ -525,7 +527,13 @@ impl AgentManager {
         let page_key = Self::page_key(html_path.as_deref());
         // Fork semantics: let any prior in-flight Stage 2 finish asynchronously in its own turn,
         // while this new turn forks cleanly from the verified snapshot so far.
-        let has_inflight_stage2 = self.active_stage2.read().unwrap().contains_key(&page_key);
+        let has_inflight_stage2 = self
+            .active_stage2
+            .read()
+            .unwrap()
+            .get(&page_key)
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
 
         let mut messages = Vec::new();
         messages.push(ChatMessage {
@@ -588,13 +596,14 @@ impl AgentManager {
         let t0 = Instant::now();
         let reply = self
             .llm
-            .chat_messages(&messages, None, "low", 1500)
+            .chat_messages(&messages, None, "low", 2200)
             .await?;
         let stage1_ms = t0.elapsed().as_millis() as u64;
-        let stage1_answer = if reply.content.is_empty() {
+        let clean_s1 = strip_raw_tool_markup(&reply.content);
+        let stage1_answer = if clean_s1.is_empty() {
             "暂时未能生成回答，请重试。".to_string()
         } else {
-            redact_secrets(&reply.content)
+            redact_secrets(&clean_s1)
         };
 
         // Server-owned conversation_id per page_key (prevents client session cross-talk).
@@ -685,7 +694,9 @@ impl AgentManager {
             self.active_stage2
                 .write()
                 .unwrap()
-                .insert(page_key.clone(), (id.clone(), handle.abort_handle()));
+                .entry(page_key.clone())
+                .or_default()
+                .push((id.clone(), handle.abort_handle()));
             (Some(id), "running".to_string())
         } else {
             (None, "skipped".to_string())
@@ -813,10 +824,13 @@ impl AgentManager {
                 });
             }
         }
-        // Clear active_stage2 entry if it still points to this job.
+        // Remove this job from active_stage2 list for page_key.
         let mut active = self.active_stage2.write().unwrap();
-        if active.get(&page_key).map(|(id, _)| id.as_str()) == Some(job_id.as_str()) {
-            active.remove(&page_key);
+        if let Some(list) = active.get_mut(&page_key) {
+            list.retain(|(id, _)| id != &job_id);
+            if list.is_empty() {
+                active.remove(&page_key);
+            }
         }
     }
 
@@ -1081,13 +1095,26 @@ impl AgentManager {
 
         for round in 0..=MAX_STAGE2_ROUNDS {
             let allow_tools = round < MAX_STAGE2_ROUNDS;
+            if !allow_tools {
+                // Explicitly instruct the model to stop calling tools and emit the final JSON
+                // so reasoning models do not leak raw `<｜DSML｜...>` tool-call markup into content.
+                messages.push(ChatMessage {
+                    role: "user".to_string(),
+                    content: Some(
+                        "工具调用轮次已结束，禁止再调用任何工具或输出工具调用标记。请直接根据上面已读取的文件内容，立即输出最终的合法 JSON 对象（只输出 JSON，不要其他文字）。"
+                            .to_string(),
+                    ),
+                    tool_calls: None,
+                    tool_call_id: None,
+                });
+            }
             let reply = self
                 .llm
                 .chat_messages(
                     &messages,
                     if allow_tools { Some(&tools) } else { None },
                     "low",
-                    2000,
+                    3000,
                 )
                 .await?;
 
@@ -1127,6 +1154,33 @@ impl AgentManager {
                     tool_calls: None,
                     tool_call_id: Some(call.id.clone()),
                 });
+            }
+        }
+
+        // If the final turn still leaked raw tool-call markup (e.g. DSML), run one clean
+        // no-tool synthesis call with a fresh history so the user never sees internal markup.
+        if contains_raw_tool_markup(&final_text) {
+            warn!("stage2 final_text contained raw tool markup; running clean synthesis retry");
+            let mut findings = String::new();
+            for m in &messages {
+                if m.role == "tool" {
+                    if let Some(ref c) = m.content {
+                        let snip: String = c.chars().take(1800).collect();
+                        findings.push_str(&snip);
+                        findings.push_str("\n---\n");
+                    }
+                }
+            }
+            let synth_user = format!(
+                "用户问题：{question}\n\n第一阶段初步回答：\n{stage1_answer}\n\n后台已读取的仓库文件内容：\n{}\n\n请直接输出最终合法 JSON 对象（不要调用任何工具）：",
+                findings.chars().take(10_000).collect::<String>()
+            );
+            if let Ok(clean_reply) = self
+                .llm
+                .chat_simple(STAGE2_SYSTEM_PROMPT, &synth_user, "low", 2500)
+                .await
+            {
+                final_text = clean_reply;
             }
         }
 
@@ -1526,8 +1580,60 @@ struct Stage2Json {
     summary_note: String,
 }
 
+fn contains_raw_tool_markup(raw: &str) -> bool {
+    raw.contains("DSML")
+        || raw.contains("<tool_call")
+        || raw.contains("<function_calls")
+        || raw.contains("<invoke name=")
+}
+
+fn strip_raw_tool_markup(raw: &str) -> String {
+    let mut s = raw.to_string();
+    // Remove any leaked DeepSeek DSML / XML tool-call blocks cleanly.
+    for (start_pat, end_pat) in [
+        ("<｜DSML｜", "</｜DSML｜"),
+        ("<|DSML|", "</|DSML|"),
+        ("<tool_call", "</tool_call>"),
+        ("<function_calls", "</function_calls>"),
+    ] {
+        loop {
+            let Some(start) = s.find(start_pat) else {
+                break;
+            };
+            if let Some(end_rel) = s[start..].rfind(end_pat) {
+                let after_end = start + end_rel + end_pat.len();
+                let cut_to = s[after_end..]
+                    .find('>')
+                    .map(|g| after_end + g + 1)
+                    .unwrap_or(after_end);
+                s.replace_range(start..cut_to, "");
+            } else {
+                s.truncate(start);
+                break;
+            }
+        }
+    }
+    // Also strip any stray single-line DSML/invoke fragments if unbalanced.
+    let cleaned_lines: Vec<&str> = s
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.contains("DSML")
+                && !t.starts_with("<invoke ")
+                && !t.starts_with("</invoke")
+                && !t.starts_with("<parameter ")
+                && !t.starts_with("</parameter")
+        })
+        .collect();
+    cleaned_lines.join("\n").trim().to_string()
+}
+
 fn parse_stage2_result(raw: &str) -> (bool, String, String) {
-    let trimmed = raw.trim();
+    let cleaned = strip_raw_tool_markup(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return (false, String::new(), "已完成后台核查（保留初步结论）".to_string());
+    }
     let candidate = if let (Some(s), Some(e)) = (trimmed.find('{'), trimmed.rfind('}')) {
         if e > s {
             &trimmed[s..=e]
@@ -1538,20 +1644,28 @@ fn parse_stage2_result(raw: &str) -> (bool, String, String) {
         trimmed
     };
     if let Ok(parsed) = serde_json::from_str::<Stage2Json>(candidate) {
-        let updated = parsed.updated_answer.trim().to_string();
+        let updated = strip_raw_tool_markup(&parsed.updated_answer);
         let needs = parsed.needs_update && !updated.is_empty();
-        let note = parsed.summary_note.trim().to_string();
-        return (needs, updated, note);
+        let note = strip_raw_tool_markup(&parsed.summary_note);
+        return (
+            needs,
+            updated,
+            if note.is_empty() {
+                "已完成后台核查".to_string()
+            } else {
+                note
+            },
+        );
     }
-    if trimmed.is_empty() {
-        (false, String::new(), "已完成后台核查".to_string())
-    } else {
-        (
-            true,
-            trimmed.chars().take(2000).collect(),
-            "后台核查补充了更多细节".to_string(),
-        )
+    // Never dump raw/truncated JSON or leaked tool markup directly into the user-visible card.
+    if trimmed.starts_with('{') || trimmed.starts_with("```json") || contains_raw_tool_markup(raw) {
+        return (false, String::new(), "已完成后台核查（保留初步结论）".to_string());
     }
+    (
+        true,
+        trimmed.chars().take(2000).collect(),
+        "后台核查补充了更多细节".to_string(),
+    )
 }
 
 #[allow(dead_code)]
@@ -2551,6 +2665,15 @@ mod tests {
         assert!(needs);
         assert_eq!(ans, "更正后的结论");
         assert_eq!(note, "核查了 README");
+    }
+
+    #[test]
+    fn parse_stage2_strips_leaked_dsml_markup() {
+        let raw = "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"read_file\">\n<｜DSML｜parameter name=\"path\">a.md</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>";
+        let (needs, ans, _note) = parse_stage2_result(raw);
+        assert!(!needs);
+        assert!(ans.is_empty());
+        assert!(!ans.contains("DSML"));
     }
 
     #[test]
