@@ -363,6 +363,38 @@ async fn post_api_agent_analyze(
     }
 }
 
+#[derive(Deserialize)]
+struct ResetAgentRequest {
+    #[serde(default)]
+    html_path: Option<String>,
+}
+
+async fn get_api_agent_history(
+    State(agent): State<Arc<AgentManager>>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let html_path = params.get("html_path").map(String::as_str);
+    let view = agent.get_page_history(html_path);
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(view),
+    )
+        .into_response()
+}
+
+async fn post_api_agent_reset(
+    State(agent): State<Arc<AgentManager>>,
+    headers: HeaderMap,
+    Json(req): Json<ResetAgentRequest>,
+) -> Response {
+    if !check_same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+    }
+    agent.reset_page_history(req.html_path.as_deref());
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
 async fn get_api_agent_job(
     State(agent): State<Arc<AgentManager>>,
     AxumPath(job_id): AxumPath<String>,
@@ -670,6 +702,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/summaries", get(get_api_summaries))
         .route("/api/summaries/refresh", post(post_api_summaries_refresh))
         .route("/api/agent/analyze", post(post_api_agent_analyze))
+        .route("/api/agent/history", get(get_api_agent_history))
+        .route("/api/agent/reset", post(post_api_agent_reset))
         .route("/api/agent/job/:id", get(get_api_agent_job))
         .route("/ignore", post(post_ignore_form))
         .route("/files/*path", get(get_static_file).head(get_static_file))

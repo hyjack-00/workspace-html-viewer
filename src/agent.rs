@@ -128,6 +128,43 @@ struct AgentJob {
     view: AgentJobView,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct StoredTurn {
+    pub role: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage1_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HydratedTurn {
+    pub role: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage1_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job: Option<AgentJobView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PageHistoryView {
+    pub html_path: Option<String>,
+    pub conversation_id: Option<String>,
+    pub dsh_session_bound: bool,
+    pub messages: Vec<HydratedTurn>,
+}
+
+#[derive(Debug, Clone)]
+struct PageConversation {
+    conversation_id: String,
+    updated_at_ms: u64,
+    messages: Vec<StoredTurn>,
+}
+
 pub struct AgentManager {
     root: PathBuf,
     llm: DeepSeekClient,
@@ -136,6 +173,7 @@ pub struct AgentManager {
     stage2_backend: Stage2Backend,
     jobs: RwLock<HashMap<String, AgentJob>>,
     dsh_sessions: RwLock<HashMap<String, String>>,
+    conversations: RwLock<HashMap<String, PageConversation>>,
     seq: AtomicU64,
 }
 
@@ -155,8 +193,127 @@ impl AgentManager {
             stage2_backend,
             jobs: RwLock::new(HashMap::new()),
             dsh_sessions: RwLock::new(HashMap::new()),
+            conversations: RwLock::new(HashMap::new()),
             seq: AtomicU64::new(1),
         })
+    }
+
+    fn page_key(html_path: Option<&str>) -> String {
+        match html_path
+            .map(|s| s.trim().trim_start_matches('/'))
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => p.to_string(),
+            None => "__workspace__".to_string(),
+        }
+    }
+
+    pub fn get_page_history(&self, html_path: Option<&str>) -> PageHistoryView {
+        let key = Self::page_key(html_path);
+        let norm_path = if key == "__workspace__" {
+            None
+        } else {
+            Some(key.clone())
+        };
+
+        let conv_opt = self.conversations.read().unwrap().get(&key).cloned();
+        let Some(conv) = conv_opt else {
+            return PageHistoryView {
+                html_path: norm_path,
+                conversation_id: None,
+                dsh_session_bound: false,
+                messages: Vec::new(),
+            };
+        };
+
+        let dsh_bound = self
+            .dsh_sessions
+            .read()
+            .unwrap()
+            .contains_key(&conv.conversation_id);
+        let jobs_guard = self.jobs.read().unwrap();
+        let messages = conv
+            .messages
+            .into_iter()
+            .map(|t| {
+                let job = t
+                    .job_id
+                    .as_deref()
+                    .and_then(|id| jobs_guard.get(id))
+                    .map(|j| j.view.clone());
+                HydratedTurn {
+                    role: t.role,
+                    content: t.content,
+                    stage1_ms: t.stage1_ms,
+                    job_id: t.job_id,
+                    job,
+                }
+            })
+            .collect();
+
+        PageHistoryView {
+            html_path: norm_path,
+            conversation_id: Some(conv.conversation_id),
+            dsh_session_bound: dsh_bound,
+            messages,
+        }
+    }
+
+    pub fn reset_page_history(&self, html_path: Option<&str>) {
+        let key = Self::page_key(html_path);
+        let removed = self.conversations.write().unwrap().remove(&key);
+        if let Some(conv) = removed {
+            self.dsh_sessions
+                .write()
+                .unwrap()
+                .remove(&conv.conversation_id);
+        }
+    }
+
+    fn record_turn(
+        &self,
+        html_path: Option<&str>,
+        conversation_id: &str,
+        question: &str,
+        stage1_answer: &str,
+        stage1_ms: u64,
+        job_id: Option<&str>,
+    ) {
+        let key = Self::page_key(html_path);
+        let now = now_ms();
+        let mut guard = self.conversations.write().unwrap();
+        if !guard.contains_key(&key) && guard.len() >= MAX_SESSIONS_KEPT {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, c)| c.updated_at_ms)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
+        let entry = guard.entry(key).or_insert_with(|| PageConversation {
+            conversation_id: conversation_id.to_string(),
+            updated_at_ms: now,
+            messages: Vec::new(),
+        });
+        entry.conversation_id = conversation_id.to_string();
+        entry.updated_at_ms = now;
+        entry.messages.push(StoredTurn {
+            role: "user".to_string(),
+            content: question.to_string(),
+            stage1_ms: None,
+            job_id: None,
+        });
+        entry.messages.push(StoredTurn {
+            role: "assistant".to_string(),
+            content: stage1_answer.to_string(),
+            stage1_ms: Some(stage1_ms),
+            job_id: job_id.map(ToString::to_string),
+        });
+        if entry.messages.len() > 40 {
+            let drain = entry.messages.len() - 40;
+            entry.messages.drain(0..drain);
+        }
     }
 
     pub fn dsh_bin_display(&self) -> String {
@@ -298,12 +455,20 @@ impl AgentManager {
             reply.content
         };
 
+        let page_key = Self::page_key(html_path.as_deref());
         let conversation_id = req
             .conversation_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.len() <= 80)
             .map(ToString::to_string)
+            .or_else(|| {
+                self.conversations
+                    .read()
+                    .unwrap()
+                    .get(&page_key)
+                    .map(|c| c.conversation_id.clone())
+            })
             .unwrap_or_else(|| {
                 format!(
                     "conv-{}-{}",
@@ -358,6 +523,15 @@ impl AgentManager {
         } else {
             (None, "skipped".to_string())
         };
+
+        self.record_turn(
+            html_path.as_deref(),
+            &conversation_id,
+            &question,
+            &stage1_answer,
+            stage1_ms,
+            job_id.as_deref(),
+        );
 
         Ok(AnalyzeResponse {
             conversation_id,
@@ -1211,5 +1385,59 @@ mod tests {
         assert!(needs);
         assert_eq!(ans, "更正后的结论");
         assert_eq!(note, "核查了 README");
+    }
+
+    #[test]
+    fn page_history_hydrates_stage2_job_and_resets_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let llm = DeepSeekClient::disabled();
+        let summaries = DirSummaryManager::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            llm.clone(),
+        );
+        let mgr = AgentManager::new(
+            dir.path().to_path_buf(),
+            llm,
+            summaries,
+            None,
+            Stage2Backend::Builtin,
+        );
+
+        mgr.insert_job(
+            "job-1".to_string(),
+            AgentJob {
+                created_at_ms: 1,
+                view: AgentJobView {
+                    job_id: "job-1".to_string(),
+                    status: "done".to_string(),
+                    backend: "dsh".to_string(),
+                    needs_update: true,
+                    updated_answer: "补充结论".to_string(),
+                    summary_note: "已核对".to_string(),
+                    files_read: vec!["README.md".to_string()],
+                    duration_ms: 500,
+                    error: None,
+                },
+            },
+        );
+        mgr.record_turn(
+            Some("proj/report.html"),
+            "conv-42",
+            "这是什么？",
+            "初步结论",
+            1200,
+            Some("job-1"),
+        );
+
+        let hist = mgr.get_page_history(Some("proj/report.html"));
+        assert_eq!(hist.conversation_id.as_deref(), Some("conv-42"));
+        assert_eq!(hist.messages.len(), 2);
+        assert_eq!(hist.messages[1].job.as_ref().unwrap().updated_answer, "补充结论");
+
+        mgr.reset_page_history(Some("proj/report.html"));
+        let after = mgr.get_page_history(Some("proj/report.html"));
+        assert!(after.conversation_id.is_none());
+        assert!(after.messages.is_empty());
     }
 }
