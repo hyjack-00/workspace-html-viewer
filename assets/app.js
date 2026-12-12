@@ -417,11 +417,11 @@
     const sorted = files.slice();
     const mode = state.config.sort || "path_asc";
     if (mode === "mtime_desc") {
-      sorted.sort((a, b) => b.entry.mtime - a.entry.mtime || (a.displayPath < b.displayPath ? -1 : 1));
+      sorted.sort((a, b) => b.entry.mtime - a.entry.mtime || a.displayPath.localeCompare(b.displayPath));
     } else if (mode === "size_desc") {
-      sorted.sort((a, b) => b.entry.size - a.entry.size || (a.displayPath < b.displayPath ? -1 : 1));
+      sorted.sort((a, b) => b.entry.size - a.entry.size || a.displayPath.localeCompare(b.displayPath));
     } else {
-      sorted.sort((a, b) => (a.entry.pathLower < b.entry.pathLower ? -1 : 1));
+      sorted.sort((a, b) => a.entry.pathLower.localeCompare(b.entry.pathLower));
     }
 
     let rendered = 0;
@@ -931,7 +931,7 @@
     const raw = document.getElementById("manualPath").value.trim();
     if (!raw) return;
     const normalized = raw.replace(/^\/+/, "");
-    window.location.href = encodePathForHref(normalized);
+    window.location.href = "/view/" + normalized.split("/").map(encodeURIComponent).join("/");
   });
 
   document.getElementById("ignoreForm").addEventListener("submit", async (ev) => {

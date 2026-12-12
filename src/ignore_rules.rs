@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn test_ignore_rules_parity() {
-        let rules = "# comment\nskip/\n*.tmp.html\nreports/private*.html\nmsmodeling-tpe\nprecision_testing_open/.tmp/archived\n";
+        let rules = "# comment\nskip/\n*.tmp.html\nreports/private*.html\nproject-legacy\nproject_alpha/.tmp/archived\n";
         let m = IgnoreMatcher::from_text(rules);
 
         assert!(m.is_ignored("skip/hidden.html"));
@@ -234,12 +234,12 @@ mod tests {
         assert!(!m.should_prune_dir("reports", "reports"));
         assert!(!m.is_ignored("reports/public.html"));
 
-        assert!(m.should_prune_dir("msmodeling-tpe", "msmodeling-tpe"));
-        assert!(m.is_ignored("msmodeling-tpe/foo/bar.html"));
+        assert!(m.should_prune_dir("project-legacy", "project-legacy"));
+        assert!(m.is_ignored("project-legacy/foo/bar.html"));
 
-        assert!(m.should_prune_dir("archived", "precision_testing_open/.tmp/archived"));
-        assert!(!m.should_prune_dir(".tmp", "precision_testing_open/.tmp"));
-        assert!(m.is_ignored("precision_testing_open/.tmp/archived"));
+        assert!(m.should_prune_dir("archived", "project_alpha/.tmp/archived"));
+        assert!(!m.should_prune_dir(".tmp", "project_alpha/.tmp"));
+        assert!(m.is_ignored("project_alpha/.tmp/archived"));
         assert!(m.is_ignored(".git/config.html"));
     }
 }

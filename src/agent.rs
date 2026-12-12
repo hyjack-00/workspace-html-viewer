@@ -372,7 +372,13 @@ impl AgentManager {
 
     fn effective_stage2_backend(&self) -> &'static str {
         match self.stage2_backend {
-            Stage2Backend::Dsh => "dsh",
+            Stage2Backend::Dsh => {
+                if self.dsh_bin.is_some() {
+                    "dsh"
+                } else {
+                    "builtin"
+                }
+            }
             Stage2Backend::Builtin => "builtin",
             Stage2Backend::Auto => {
                 if self.dsh_bin.is_some() {
@@ -694,10 +700,11 @@ impl AgentManager {
                 });
             }
             Ok(Err(e)) => {
-                warn!("stage2 job {job_id} failed: {e}");
+                let safe_err = redact_secrets(&e);
+                warn!("stage2 job {job_id} failed: {safe_err}");
                 self.update_job(&job_id, |v| {
                     v.status = "error".to_string();
-                    v.error = Some(e);
+                    v.error = Some(safe_err);
                     v.duration_ms = elapsed;
                 });
             }
@@ -723,6 +730,11 @@ impl AgentManager {
         let Some(dsh_bin) = self.dsh_bin.as_ref() else {
             return Err("dsh binary not found".to_string());
         };
+        if let Some(parent) = self.dsh_patch_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建只读策略目录失败: {e}"))?;
+        }
+        fs::write(&self.dsh_patch_path, DSH_READONLY_PATCH_YML)
+            .map_err(|e| format!("写入 dsh 只读策略失败: {e}"))?;
 
         let existing_session = self
             .dsh_sessions
@@ -827,31 +839,45 @@ impl AgentManager {
                         .or_else(|| v.get("name"))
                         .and_then(|s| s.as_str())
                         .unwrap_or("");
-                    if matches!(
+                    let allowed_tool = matches!(
                         tool_name,
-                        "write" | "edit" | "bash" | "shell" | "web_fetch" | "web_search"
-                    ) {
-                        policy_violation = Some(format!("拦截不允许的工具调用: {tool_name}"));
+                        "read" | "read_file" | "glob" | "grep" | "ls" | "list_dir" | "search" | "find"
+                    );
+                    if !allowed_tool {
+                        policy_violation = Some(format!("拦截非只读白名单工具调用: {tool_name}"));
                         let _ = child.kill().await;
                         break;
                     }
-                    let path_cand = v
-                        .pointer("/input/file_path")
-                        .or_else(|| v.pointer("/input/path"))
-                        .or_else(|| v.pointer("/arguments/file_path"))
-                        .or_else(|| v.pointer("/arguments/path"))
-                        .and_then(|s| s.as_str());
-                    if let Some(p) = path_cand {
-                        if !is_dsh_path_allowed(&self.root, p) {
-                            policy_violation =
-                                Some(format!("拦截越界或敏感路径访问: {p}"));
-                            let _ = child.kill().await;
-                            break;
+                    let path_pointers = [
+                        "/input/file_path",
+                        "/input/path",
+                        "/input/dir",
+                        "/input/directory",
+                        "/input/root",
+                        "/input/cwd",
+                        "/arguments/file_path",
+                        "/arguments/path",
+                        "/arguments/dir",
+                        "/arguments/directory",
+                        "/arguments/root",
+                        "/arguments/cwd",
+                    ];
+                    for ptr in path_pointers {
+                        if let Some(p) = v.pointer(ptr).and_then(|s| s.as_str()) {
+                            if !is_dsh_path_allowed(&self.root, p) {
+                                policy_violation =
+                                    Some(format!("拦截越界或敏感路径访问: {p}"));
+                                let _ = child.kill().await;
+                                break;
+                            }
+                            let s = p.to_string();
+                            if !files_read.contains(&s) && files_read.len() < 20 {
+                                files_read.push(s);
+                            }
                         }
-                        let s = p.to_string();
-                        if !files_read.contains(&s) && files_read.len() < 20 {
-                            files_read.push(s);
-                        }
+                    }
+                    if policy_violation.is_some() {
+                        break;
                     }
                 }
                 _ => {}
@@ -1126,7 +1152,30 @@ pub fn is_dsh_path_allowed(root: &Path, raw: &str) -> bool {
             }
         }
     }
-    let resolved = fs::canonicalize(&candidate).unwrap_or(candidate);
+    // Canonicalize candidate or its nearest existing ancestor so symlink-prefixed globs cannot escape root.
+    let resolved = if let Ok(c) = fs::canonicalize(&candidate) {
+        c
+    } else {
+        let mut cur = candidate.as_path();
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            if let Ok(c) = fs::canonicalize(cur) {
+                let mut rebuilt = c;
+                for s in suffix.into_iter().rev() {
+                    rebuilt.push(s);
+                }
+                break rebuilt;
+            }
+            let Some(name) = cur.file_name() else {
+                return false;
+            };
+            suffix.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                return false;
+            };
+            cur = parent;
+        }
+    };
     if !resolved.starts_with(root) {
         return false;
     }
@@ -1144,12 +1193,20 @@ pub fn is_dsh_path_allowed(root: &Path, raw: &str) -> bool {
     true
 }
 
-/// Deterministic output sanitizer that redacts common API keys, tokens, and private keys.
+/// Deterministic output sanitizer that redacts common API keys, tokens, and full PEM private key blocks.
 pub fn redact_secrets(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
+    let mut in_private_key_block = false;
     for line in input.split_inclusive('\n') {
         let lower = line.to_ascii_lowercase();
+        if in_private_key_block {
+            if lower.contains("-----end ") && lower.contains("private key-----") {
+                in_private_key_block = false;
+            }
+            continue;
+        }
         if lower.contains("-----begin ") && lower.contains("private key-----") {
+            in_private_key_block = true;
             out.push_str("[REDACTED_PRIVATE_KEY]\n");
             continue;
         }
@@ -1168,7 +1225,15 @@ pub fn redact_secrets(input: &str) -> String {
             if rest.starts_with("sk-")
                 || rest.starts_with("ghp_")
                 || rest.starts_with("gho_")
+                || rest.starts_with("ghs_")
+                || rest.starts_with("ghu_")
+                || rest.starts_with("github_pat_")
+                || rest.starts_with("xoxb-")
+                || rest.starts_with("xoxp-")
+                || rest.starts_with("AIza")
+                || rest.starts_with("hf_")
                 || rest.starts_with("AKIA")
+                || rest.starts_with("ASIA")
             {
                 let tok_len = rest
                     .bytes()
@@ -1641,11 +1706,13 @@ mod tests {
         assert!(!is_dsh_path_allowed(&root, ".git/config"));
         assert!(!is_dsh_path_allowed(&root, "keys/id_rsa"));
 
-        let leaked = "Key is sk-1234567890abcdef1234567890 and\nDEEPSEEK_API_KEY=sk-abcd1234567890abcd\n-----BEGIN RSA PRIVATE KEY-----\n";
+        let leaked = "Key is sk-1234567890abcdef1234567890 and\nDEEPSEEK_API_KEY=sk-abcd1234567890abcd\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretbodyline\n-----END RSA PRIVATE KEY-----\nafter key\n";
         let scrubbed = redact_secrets(leaked);
         assert!(!scrubbed.contains("sk-1234567890"));
         assert!(!scrubbed.contains("DEEPSEEK_API_KEY="));
         assert!(!scrubbed.contains("BEGIN RSA PRIVATE KEY"));
+        assert!(!scrubbed.contains("MIIEowIBAAKCAQEAsecretbodyline"));
+        assert!(scrubbed.contains("after key"));
         assert!(scrubbed.contains("[REDACTED_SECRET]"));
         assert!(scrubbed.contains("[REDACTED_ENV_SECRET]"));
         assert!(scrubbed.contains("[REDACTED_PRIVATE_KEY]"));

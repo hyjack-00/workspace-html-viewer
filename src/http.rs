@@ -797,8 +797,8 @@ mod tests {
         let root = root_dir.path();
 
         std::fs::write(root.join("report.html"), "<title>精度报告</title><h1>report</h1>").unwrap();
-        std::fs::create_dir_all(root.join("precision_testing_open/sub")).unwrap();
-        std::fs::write(root.join("precision_testing_open/sub/a.html"), "a").unwrap();
+        std::fs::create_dir_all(root.join("archive_runs/sub")).unwrap();
+        std::fs::write(root.join("archive_runs/sub/a.html"), "a").unwrap();
         std::fs::write(root.join("style.css"), "body{}").unwrap();
         std::fs::write(root.join("icon.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         std::fs::write(root.join("secret.bin"), b"secret").unwrap();
@@ -908,7 +908,7 @@ mod tests {
             .unwrap()
             .contains("default-src 'self'"));
 
-        // 2. GET /api/index returns gzipped JSON + ETag + default collapsed precision_testing_open
+        // 2. GET /api/index returns gzipped JSON + ETag
         let resp = app
             .clone()
             .oneshot(
@@ -1009,7 +1009,6 @@ mod tests {
         assert_eq!(cfg_resp.status(), StatusCode::OK);
         let reloaded = crate::config::load_config(state_dir.path(), root);
         assert!(reloaded.collapsed_dirs.contains(&"docs".to_string()));
-        assert!(reloaded.collapsed_dirs.contains(&"precision_testing_open".to_string()));
 
         // 6. POST /ignore backwards-compatible form endpoint filters immediately
         let ig_resp = app

@@ -39,7 +39,7 @@ struct Args {
     #[arg(long)]
     state_dir: Option<PathBuf>,
 
-    /// Number of parallel scanner threads (defaults to min(available_cpus, 4))
+    /// Number of parallel scanner threads (defaults to min(available_cpus * 2, 8))
     #[arg(long)]
     threads: Option<usize>,
 

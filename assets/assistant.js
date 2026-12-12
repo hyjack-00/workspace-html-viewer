@@ -347,11 +347,12 @@
         const res = await fetch(`/api/agent/job/${encodeURIComponent(jobId)}`, {
           cache: "no-store",
         });
-        if (!res.ok) {
+        if (!res.ok || !state.activePolls.has(jobId)) {
           state.activePolls.delete(jobId);
           return;
         }
         const job = await res.json();
+        if (!state.activePolls.has(jobId)) return;
         if (job.status === "running" && attempts < 45) {
           setTimeout(tick, 1600);
           return;
@@ -388,6 +389,7 @@
     appendUserBubble(q);
     const loadingBubble = appendLoadingBubble();
 
+    const reqSeq = state.restoreSeq;
     const historySnapshot = state.history.slice(-6);
     state.history.push({ role: "user", content: q });
 
@@ -404,6 +406,7 @@
         }),
       });
       const data = await res.json().catch(() => ({}));
+      if (reqSeq !== state.restoreSeq) return;
       loadingBubble.textContent = "";
 
       if (!res.ok) {
@@ -533,7 +536,7 @@
     inputEl.rows = 1;
     inputEl.placeholder = "提问，Enter 发送…";
     inputEl.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.shiftKey) {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         const v = inputEl.value;
         inputEl.value = "";

@@ -73,7 +73,7 @@ pub fn config_path(state_dir: &Path) -> PathBuf {
     state_dir.join("config.json")
 }
 
-pub fn load_config(state_dir: &Path, root: &Path) -> ViewerConfig {
+pub fn load_config(state_dir: &Path, _root: &Path) -> ViewerConfig {
     let path = config_path(state_dir);
     if let Ok(raw) = fs::read_to_string(&path) {
         if let Ok(mut cfg) = serde_json::from_str::<ViewerConfig>(&raw) {
@@ -81,11 +81,7 @@ pub fn load_config(state_dir: &Path, root: &Path) -> ViewerConfig {
             return cfg;
         }
     }
-    // First-time default: if `precision_testing_open` exists in workspace, collapse it by default.
-    let mut cfg = ViewerConfig::default();
-    if root.join("precision_testing_open").is_dir() {
-        cfg.collapsed_dirs.push("precision_testing_open".to_string());
-    }
+    let cfg = ViewerConfig::default();
     let _ = save_config(state_dir, &cfg);
     cfg
 }

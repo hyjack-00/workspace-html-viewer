@@ -244,19 +244,32 @@ fn resolve_api_key() -> Option<String> {
             return Some(trimmed.to_string());
         }
     }
-    let home = std::env::var("HOME").ok()?;
-    let env_path = PathBuf::from(home).join(".dsh").join(".env");
-    let content = std::fs::read_to_string(env_path).ok()?;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
+    let mut candidates = Vec::new();
+    if let Ok(dsh_home) = std::env::var("DSH_HOME") {
+        if !dsh_home.trim().is_empty() {
+            candidates.push(PathBuf::from(dsh_home.trim()).join(".env"));
         }
-        let cleaned = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
-        if let Some(rest) = cleaned.strip_prefix("DEEPSEEK_API_KEY=") {
-            let val = rest.trim().trim_matches('"').trim_matches('\'');
-            if !val.is_empty() {
-                return Some(val.to_string());
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            candidates.push(PathBuf::from(home).join(".dsh").join(".env"));
+        }
+    }
+    for env_path in candidates {
+        let Ok(content) = std::fs::read_to_string(env_path) else {
+            continue;
+        };
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cleaned = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+            if let Some(rest) = cleaned.strip_prefix("DEEPSEEK_API_KEY=") {
+                let val = rest.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
             }
         }
     }

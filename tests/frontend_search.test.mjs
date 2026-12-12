@@ -154,32 +154,32 @@ test("search matches files inside a default-collapsed folder and shows it collap
   const { state, filterEntries, buildTree, isDirCollapsed, renderTree } = api;
 
   state.entries = [
-    makeEntry("precision_testing_open/.runs/run_42/deep_bug_report.html"),
-    makeEntry("precision_testing_open/docs/overview.html"),
-    makeEntry("DynaSim/docs/sim_report.html"),
+    makeEntry("archive_runs/.runs/run_42/deep_bug_report.html"),
+    makeEntry("archive_runs/docs/overview.html"),
+    makeEntry("project_a/docs/sim_report.html"),
   ];
-  state.config = { collapsed_dirs: ["precision_testing_open"], max_tree_depth: 2, sort: "path_asc" };
-  state.persistedCollapsed = new Set(["precision_testing_open"]);
+  state.config = { collapsed_dirs: ["archive_runs"], max_tree_depth: 2, sort: "path_asc" };
+  state.persistedCollapsed = new Set(["archive_runs"]);
   state.dirSummaries = {
-    precision_testing_open: "测试目录摘要（仅悬浮显示）",
-    DynaSim: "仿真项目摘要（仅悬浮显示）",
+    archive_runs: "测试目录摘要（仅悬浮显示）",
+    project_a: "项目摘要（仅悬浮显示）",
   };
 
-  // Search for a file nested deep inside the collapsed precision_testing_open folder
+  // Search for a file nested deep inside the collapsed archive_runs folder
   state.query = "deep_bug_report";
   state.tokens = ["deep_bug_report"];
 
   const filtered = filterEntries();
   assert.equal(filtered.length, 1);
-  assert.equal(filtered[0].path, "precision_testing_open/.runs/run_42/deep_bug_report.html");
+  assert.equal(filtered[0].path, "archive_runs/.runs/run_42/deep_bug_report.html");
 
   const tree = buildTree(filtered, 2);
-  assert.equal(tree.folders.has("precision_testing_open"), true);
-  assert.equal(tree.folders.has("DynaSim"), false);
-  assert.equal(tree.folders.get("precision_testing_open").totalCount, 1);
+  assert.equal(tree.folders.has("archive_runs"), true);
+  assert.equal(tree.folders.has("project_a"), false);
+  assert.equal(tree.folders.get("archive_runs").totalCount, 1);
 
   // Collapsed state MUST be preserved during search
-  assert.equal(isDirCollapsed("precision_testing_open"), true);
+  assert.equal(isDirCollapsed("archive_runs"), true);
 
   renderTree();
   const treeEl = byId.get("treeContainer");
@@ -202,19 +202,19 @@ test("search matches files inside a session-collapsed folder and preserves colla
   const { state, filterEntries, isDirCollapsed, renderTree } = api;
 
   state.entries = [
-    makeEntry("DynaSim/docs/sim_report.html"),
-    makeEntry("OpRaptor/docs/paper.html"),
+    makeEntry("project_a/docs/sim_report.html"),
+    makeEntry("project_b/docs/paper.html"),
   ];
   state.config = { collapsed_dirs: [], max_tree_depth: 2, sort: "path_asc" };
-  state.sessionTouched.add("DynaSim");
-  state.sessionCollapsed.add("DynaSim");
+  state.sessionTouched.add("project_a");
+  state.sessionCollapsed.add("project_a");
 
   state.query = "sim_report";
   state.tokens = ["sim_report"];
 
   const filtered = filterEntries();
   assert.equal(filtered.length, 1);
-  assert.equal(isDirCollapsed("DynaSim"), true);
+  assert.equal(isDirCollapsed("project_a"), true);
 
   renderTree();
   const treeEl = byId.get("treeContainer");

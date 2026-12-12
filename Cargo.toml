@@ -1,6 +1,6 @@
 [package]
 name = "workspace-html-viewer"
-version = "0.2.0"
+version = "0.1.0"
 edition = "2021"
 description = "High-performance read-only HTML navigator and static file server for /workspace"
 
