@@ -505,14 +505,17 @@ impl AgentManager {
         .map_err(|_| "AI 服务内部信号量异常".to_string())?;
 
         // Extract rich lossless/multi-zone HTML digest (up to 28,000 chars: full text for <26k reports,
-        // or outline + head + embedded JSON + middle + tail for multi-MB reports) to maximize accuracy within <15s.
+        // or outline + query hits + head + embedded JSON + middle + tail for multi-MB reports).
         let html_excerpt = if let Some(ref rel) = html_path {
             let root = self.root.clone();
             let rel_clone = rel.clone();
-            tokio::task::spawn_blocking(move || extract_html_text(&root, &rel_clone, 28_000))
-                .await
-                .map_err(|e| format!("读取 HTML 失败: {e}"))?
-                .ok_or_else(|| format!("无法读取文件: {rel}"))?
+            let q_clone = question.clone();
+            tokio::task::spawn_blocking(move || {
+                extract_html_text_for_query(&root, &rel_clone, Some(&q_clone), 28_000)
+            })
+            .await
+            .map_err(|e| format!("读取 HTML 失败: {e}"))?
+            .ok_or_else(|| format!("无法读取文件: {rel}"))?
         } else {
             String::new()
         };
@@ -1551,18 +1554,27 @@ fn parse_stage2_result(raw: &str) -> (bool, String, String) {
     }
 }
 
+#[allow(dead_code)]
 pub fn extract_html_text(root: &Path, rel_path: &str, max_chars: usize) -> Option<String> {
+    extract_html_text_for_query(root, rel_path, None, max_chars)
+}
+
+pub fn extract_html_text_for_query(
+    root: &Path,
+    rel_path: &str,
+    question: Option<&str>,
+    max_chars: usize,
+) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
 
     let full = safe_resolve(root, rel_path)?;
     if !full.is_file() {
         return None;
     }
-    let mut f = fs::File::open(full).ok()?;
+    let mut f = fs::File::open(&full).ok()?;
     let file_len = f.metadata().ok().map(|m| m.len()).unwrap_or(0);
 
-    // Sample head (up to 2MB), middle (256KB at 50% for >2.5MB files), and tail (512KB for >2MB files)
-    // so we preserve maximum information even on 40MB HTML reports in <20ms.
+    // Sample head (up to 2MB), middle (256KB at 50% for >2.5MB files), and tail (512KB for >2MB files).
     let head_cap: usize = 2 * 1024 * 1024;
     let mid_cap: usize = 256 * 1024;
     let tail_cap: usize = 512 * 1024;
@@ -1578,7 +1590,7 @@ pub fn extract_html_text(root: &Path, rel_path: &str, max_chars: usize) -> Optio
         if f.seek(SeekFrom::Start(mid_offset)).is_ok() {
             if let Ok(nm) = f.read(&mut mbuf) {
                 mbuf.truncate(nm);
-                Some(String::from_utf8_lossy(&mbuf).into_owned())
+                Some(align_to_tag_start(&String::from_utf8_lossy(&mbuf)).to_string())
             } else {
                 None
             }
@@ -1594,7 +1606,7 @@ pub fn extract_html_text(root: &Path, rel_path: &str, max_chars: usize) -> Optio
         if f.seek(SeekFrom::End(-(tail_cap as i64))).is_ok() {
             if let Ok(nt) = f.read(&mut tbuf) {
                 tbuf.truncate(nt);
-                Some(String::from_utf8_lossy(&tbuf).into_owned())
+                Some(align_to_tag_start(&String::from_utf8_lossy(&tbuf)).to_string())
             } else {
                 None
             }
@@ -1636,28 +1648,30 @@ pub fn extract_html_text(root: &Path, rel_path: &str, max_chars: usize) -> Optio
         digest.push('\n');
     }
 
-    // 2. Check for embedded JSON/SPA data first (e.g. <script type="application/json"> in TraceFold)
+    // 2. Check for embedded JSON/SPA data (<script type="application/json">)
     let embedded_json = if head_str.to_ascii_lowercase().contains("application/json") {
         extract_embedded_json_preview(&head_str, 6_000)
     } else {
         None
     };
 
-    // 3. Clean stripped head body text (lossless when entire report fits within max_chars!)
+    // 3. Clean stripped head body text (skips hidden DOM elements & caps huge tables to 12+3 rows)
     let head_full_text = strip_html_to_text(&head_str, max_chars + 4000);
     let head_chars: Vec<char> = head_full_text.chars().collect();
     let json_reserve = if embedded_json.is_some() { 6_200 } else { 0 };
 
+    // Lossless path when full document fits cleanly within max_chars
     if tail_str.is_none() && head_chars.len() + digest.chars().count() + json_reserve <= max_chars {
-        // Lossless path: include 100% of stripped text!
+        if let Some(ref js) = embedded_json {
+            digest.push_str("[说明] 此网页为前端 JS 渲染页面，真实报告数据位于下方内嵌 JSON 区块中。\n\n");
+            digest.push_str("[页面内嵌 JSON 数据摘录]\n");
+            digest.push_str(js);
+            digest.push_str("\n\n");
+        }
         digest.push_str("[完整正文内容]\n");
         digest.push_str(&head_full_text);
         digest.push('\n');
-        if let Some(ref js) = embedded_json {
-            digest.push_str("\n[页面内嵌 JSON 数据摘录（此页面由前端 JS 渲染该数据）]\n");
-            digest.push_str(js);
-            digest.push('\n');
-        } else if head_chars.len() < 1500 {
+        if embedded_json.is_none() && head_chars.len() < 1500 {
             if let Some(js) = extract_embedded_json_preview(&head_str, 6_000) {
                 digest.push_str("\n[页面内嵌数据摘录]\n");
                 digest.push_str(&js);
@@ -1667,28 +1681,67 @@ pub fn extract_html_text(root: &Path, rel_path: &str, max_chars: usize) -> Optio
         return Some(digest.chars().take(max_chars).collect());
     }
 
-    // Multi-zone compression path for very long reports (>max_chars)
-    let head_budget = (max_chars * 52 / 100).max(6000);
+    // 4. Query-aware full-file snippet search for large reports (budget reserved BEFORE head/tail!)
+    let mut query_section = String::new();
+    if let Some(q) = question {
+        let tokens = extract_query_tokens(q);
+        if !tokens.is_empty() {
+            let hits = scan_file_for_query_hits(&full, &tokens, 8, Duration::from_millis(25));
+            if !hits.is_empty() {
+                query_section.push_str("[与问题直接相关的全文命中片段]\n");
+                for hit in hits {
+                    query_section.push_str("- ");
+                    query_section.push_str(&hit);
+                    query_section.push('\n');
+                }
+                query_section.push('\n');
+            }
+        }
+    }
+    let query_chars = query_section.chars().count().min(3_200);
+    if !query_section.is_empty() {
+        digest.extend(query_section.chars().take(query_chars));
+    }
+
+    // 5. Multi-zone balanced budgets (remaining budget split cleanly across head / JSON / mid / tail)
+    let remaining = max_chars.saturating_sub(digest.chars().count());
+    let tail_budget = if tail_str.is_some() || head_chars.len() > remaining {
+        (remaining * 20 / 100).min(5_200)
+    } else {
+        0
+    };
+    let mid_budget = if mid_str.is_some() {
+        (remaining * 15 / 100).min(3_800)
+    } else {
+        0
+    };
+    let json_budget = if embedded_json.is_some() {
+        (remaining * 22 / 100).min(5_500)
+    } else {
+        0
+    };
+    let head_budget = remaining.saturating_sub(tail_budget + mid_budget + json_budget);
+
+    if let Some(ref js) = embedded_json {
+        digest.push_str("[说明] 此网页包含前端 JS 内嵌 JSON 数据。\n[页面内嵌 JSON 数据摘录]\n");
+        digest.extend(js.chars().take(json_budget));
+        digest.push_str("\n\n");
+    }
+
     digest.push_str("[正文开头与核心内容]\n");
     let take_head = head_chars.len().min(head_budget);
     digest.extend(&head_chars[..take_head]);
     digest.push('\n');
 
-    if let Some(ref js) = embedded_json {
-        digest.push_str("\n[页面内嵌 JSON 数据摘录]\n");
-        digest.push_str(js);
-        digest.push('\n');
-    } else if take_head < 1800 {
-        if let Some(js) = extract_embedded_json_preview(&head_str, 5_000) {
+    if embedded_json.is_none() && take_head < 1800 {
+        if let Some(js) = extract_embedded_json_preview(&head_str, 4_500) {
             digest.push_str("\n[页面内嵌数据摘录]\n");
             digest.push_str(&js);
             digest.push('\n');
         }
     }
 
-    // Middle sample for multi-MB reports
     if let Some(ref ms) = mid_str {
-        let mid_budget = max_chars.saturating_sub(digest.chars().count()).min(4_000);
         if mid_budget > 400 {
             let mid_text = strip_html_to_text(ms, mid_budget);
             if mid_text.chars().count() > 100 {
@@ -1699,8 +1752,6 @@ pub fn extract_html_text(root: &Path, rel_path: &str, max_chars: usize) -> Optio
         }
     }
 
-    // Tail / Conclusion snippet
-    let tail_budget = max_chars.saturating_sub(digest.chars().count()).min(5_500);
     if tail_budget > 400 {
         if let Some(ref ts) = tail_str {
             let tail_text = strip_html_to_text(ts, tail_budget * 2);
@@ -1720,36 +1771,283 @@ pub fn extract_html_text(root: &Path, rel_path: &str, max_chars: usize) -> Optio
     Some(digest.chars().take(max_chars).collect())
 }
 
-fn extract_html_headings(html: &str, max_headings: usize) -> Vec<String> {
-    let lower = html.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i + 4 < bytes.len() && out.len() < max_headings {
-        if bytes[i] == b'<'
-            && bytes[i + 1] == b'h'
-            && matches!(bytes[i + 2], b'1' | b'2' | b'3' | b'4')
-            && matches!(bytes[i + 3], b'>' | b' ' | b'\t' | b'\n' | b'\r')
-        {
-            let lvl = bytes[i + 2] as char;
-            let close_tag = format!("</h{lvl}>");
-            if let Some(gt_rel) = lower[i..].find('>') {
-                let start = i + gt_rel + 1;
-                if let Some(end_rel) = lower[start..].find(&close_tag) {
-                    let raw_inner = &html[start..start + end_rel];
-                    let text = strip_html_to_text(raw_inner, 100)
-                        .replace('\n', " ")
-                        .trim()
-                        .to_string();
-                    if !text.is_empty() && !out.contains(&text) {
-                        out.push(text);
-                    }
-                    i = start + end_rel + close_tag.len();
-                    continue;
+fn align_to_tag_start(s: &str) -> &str {
+    if let Some(pos) = s.find('<') {
+        &s[pos..]
+    } else {
+        s
+    }
+}
+
+/// Extract specific ASCII identifiers and CJK phrases from a user question (zero external NLP deps).
+fn extract_query_tokens(question: &str) -> Vec<String> {
+    const EN_STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "what", "how", "why", "are", "from", "into",
+        "html", "page", "report", "file", "about", "does", "show", "give",
+    ];
+    const ZH_STOP: &[&str] = &[
+        "一句话", "说明", "这份", "这个", "报告", "网页", "页面", "是什么", "什么", "列出", "最核心",
+        "核心", "结论", "要点", "数据", "关键", "总结", "一下", "解释", "请问", "帮我", "快速",
+        "看懂", "里面", "内容", "主要", "哪些", "如何", "怎么", "为什么", "多少", "以及", "或者",
+        "还是", "可以", "分析", "介绍", "详细", "具体", "情况", "结果",
+    ];
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut ascii_cur = String::new();
+    let mut cjk_cur = String::new();
+
+    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.len() >= 2 && buf.chars().any(|c| c.is_ascii_alphanumeric()) {
+            let lower = buf.to_ascii_lowercase();
+            let has_digit_or_upper = buf
+                .chars()
+                .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase() || c == '_');
+            if (buf.len() >= 3 || has_digit_or_upper) && !EN_STOP.contains(&lower.as_str()) {
+                if !out.contains(&lower) {
+                    out.push(lower);
                 }
             }
         }
-        i += 1;
+        buf.clear();
+    };
+
+    let flush_cjk = |buf: &mut String, out: &mut Vec<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        let mut cleaned = buf.clone();
+        for sw in ZH_STOP {
+            cleaned = cleaned.replace(sw, " ");
+        }
+        for part in cleaned.split(|c: char| {
+            c.is_whitespace() || matches!(c, '的' | '了' | '和' | '与' | '在' | '是' | '有' | '中' | '吗' | '呢' | '把' | '被')
+        }) {
+            let chars: Vec<char> = part.chars().collect();
+            if chars.len() >= 2 && chars.len() <= 6 {
+                let s: String = chars.into_iter().collect();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            } else if chars.len() > 6 {
+                let s: String = chars.iter().take(4).collect();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+        buf.clear();
+    };
+
+    for ch in question.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            flush_cjk(&mut cjk_cur, &mut tokens);
+            ascii_cur.push(ch);
+        } else if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            flush_ascii(&mut ascii_cur, &mut tokens);
+            cjk_cur.push(ch);
+        } else {
+            flush_ascii(&mut ascii_cur, &mut tokens);
+            flush_cjk(&mut cjk_cur, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii_cur, &mut tokens);
+    flush_cjk(&mut cjk_cur, &mut tokens);
+
+    // Prioritize longer / more specific tokens first, cap to 6 tokens.
+    tokens.sort_by(|a, b| b.len().cmp(&a.len()));
+    tokens.truncate(6);
+    tokens
+}
+
+/// Stream-scan a large HTML file in 256KB chunks with a hard time guard (e.g. 25ms) to pull clean
+/// text snippets matching query tokens while ignoring `<script>` (non-JSON), `<style>`, and `<svg>`.
+fn scan_file_for_query_hits(
+    path: &Path,
+    tokens: &[String],
+    max_hits: usize,
+    time_budget: Duration,
+) -> Vec<String> {
+    use std::io::Read;
+
+    let Ok(mut f) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let t0 = Instant::now();
+    let chunk_size = 256 * 1024;
+    let overlap = 512;
+    let mut buf = vec![0u8; chunk_size + overlap];
+    let mut carry = 0usize;
+    let mut hits = Vec::new();
+    let mut per_token_hits = vec![0usize; tokens.len()];
+
+    while hits.len() < max_hits && t0.elapsed() < time_budget {
+        let Ok(n) = f.read(&mut buf[carry..carry + chunk_size]) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let total = carry + n;
+        let chunk_str = String::from_utf8_lossy(&buf[..total]);
+        let chunk_lower = chunk_str.to_ascii_lowercase();
+
+        for (ti, tok) in tokens.iter().enumerate() {
+            if hits.len() >= max_hits || per_token_hits[ti] >= 3 {
+                continue;
+            }
+            let mut search_pos = 0usize;
+            while search_pos < chunk_lower.len() && hits.len() < max_hits && per_token_hits[ti] < 3 {
+                let Some(rel) = chunk_lower[search_pos..].find(tok.as_str()) else {
+                    break;
+                };
+                let abs = search_pos + rel;
+                search_pos = (abs + tok.len() + 1024).min(chunk_lower.len());
+                while search_pos < chunk_lower.len() && !chunk_lower.is_char_boundary(search_pos) {
+                    search_pos += 1;
+                }
+
+                // Extract +-280 byte window aligned to UTF-8 char boundaries
+                let mut w_start = abs.saturating_sub(240);
+                while w_start < chunk_str.len() && !chunk_str.is_char_boundary(w_start) {
+                    w_start += 1;
+                }
+                let mut w_end = (abs + tok.len() + 280).min(chunk_str.len());
+                while w_end > w_start && !chunk_str.is_char_boundary(w_end) {
+                    w_end -= 1;
+                }
+                let raw_win = &chunk_str[w_start..w_end];
+                // Skip obvious minified CSS/JS/base64 noise
+                let code_chars = raw_win
+                    .bytes()
+                    .filter(|b| matches!(b, b'{' | b'}' | b';' | b'(' | b')'))
+                    .count();
+                if raw_win.len() > 80 && code_chars * 5 > raw_win.len() {
+                    continue;
+                }
+                let clean = strip_html_to_text(raw_win, 320).replace('\n', " ");
+                let trimmed = clean.trim();
+                if trimmed.len() >= 12 && !hits.iter().any(|h: &String| h == trimmed) {
+                    hits.push(trimmed.to_string());
+                    per_token_hits[ti] += 1;
+                }
+            }
+        }
+
+        if total > overlap {
+            buf.copy_within(total - overlap..total, 0);
+            carry = overlap;
+        } else {
+            break;
+        }
+    }
+    hits
+}
+
+fn extract_html_headings(html: &str, max_headings: usize) -> Vec<String> {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut skip_until: Option<&'static [u8]> = None;
+    let mut hidden_block: Option<(String, usize)> = None;
+
+    while i < len && out.len() < max_headings {
+        if let Some(end_tag) = skip_until {
+            if i + end_tag.len() <= len
+                && bytes[i..i + end_tag.len()].eq_ignore_ascii_case(end_tag)
+            {
+                i += end_tag.len();
+                if end_tag.starts_with(b"</") {
+                    while i < len && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    if i < len {
+                        i += 1;
+                    }
+                }
+                skip_until = None;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if i + 4 <= len && &bytes[i..i + 4] == b"<!--" {
+            skip_until = Some(b"-->");
+            i += 4;
+            continue;
+        }
+        if i + 7 <= len && bytes[i..i + 7].eq_ignore_ascii_case(b"<script") {
+            skip_until = Some(b"</script");
+            i += 7;
+            continue;
+        }
+        if i + 6 <= len && bytes[i..i + 6].eq_ignore_ascii_case(b"<style") {
+            skip_until = Some(b"</style");
+            i += 6;
+            continue;
+        }
+
+        let mut gt = i + 1;
+        while gt < len && bytes[gt] != b'>' {
+            gt += 1;
+        }
+        let tag_end = if gt < len { gt + 1 } else { len };
+        let full_tag = &html[i..tag_end];
+        let tag_rest = &html[i + 1..gt];
+        let is_closing = tag_rest.starts_with('/');
+        let tag_name: String = tag_rest
+            .trim_start_matches('/')
+            .chars()
+            .take(16)
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+
+        if let Some((ref htag, ref mut depth)) = hidden_block {
+            if tag_name == *htag {
+                if is_closing {
+                    *depth = depth.saturating_sub(1);
+                    if *depth == 0 {
+                        hidden_block = None;
+                    }
+                } else if !full_tag.ends_with("/>") {
+                    *depth += 1;
+                }
+            }
+            i = tag_end;
+            continue;
+        } else if !is_closing && is_hidden_container_tag(&tag_name, full_tag) {
+            hidden_block = Some((tag_name, 1));
+            i = tag_end;
+            continue;
+        }
+
+        if !is_closing && matches!(tag_name.as_str(), "h1" | "h2" | "h3" | "h4") {
+            let close_tag = format!("</{tag_name}>");
+            let mut win_end = (tag_end + 4096).min(len);
+            while win_end < len && !html.is_char_boundary(win_end) {
+                win_end += 1;
+            }
+            let lower_win = html[tag_end..win_end].to_ascii_lowercase();
+            if let Some(end_rel) = lower_win.find(&close_tag) {
+                let raw_inner = &html[tag_end..tag_end + end_rel];
+                let text = strip_html_inner(raw_inner, 100, false)
+                    .replace('\n', " ")
+                    .trim()
+                    .to_string();
+                if !text.is_empty() && !out.contains(&text) {
+                    out.push(text);
+                }
+                i = tag_end + end_rel + close_tag.len();
+                continue;
+            }
+        }
+        i = tag_end;
     }
     out
 }
@@ -1802,18 +2100,153 @@ fn extract_embedded_json_preview(html: &str, max_chars: usize) -> Option<String>
     None
 }
 
+struct TableCapState {
+    rows_seen: usize,
+    rows_emitted: usize,
+    rows_omitted: usize,
+    chars_emitted: usize,
+    skipping_row: bool,
+    cur_row_start: usize,
+    tail_rows: [(usize, usize); 3],
+    tail_len: usize,
+    tail_idx: usize,
+}
+
+impl TableCapState {
+    fn new() -> Self {
+        Self {
+            rows_seen: 0,
+            rows_emitted: 0,
+            rows_omitted: 0,
+            chars_emitted: 0,
+            skipping_row: false,
+            cur_row_start: 0,
+            tail_rows: [(0, 0); 3],
+            tail_len: 0,
+            tail_idx: 0,
+        }
+    }
+
+    fn record_tail_row(&mut self, start: usize, end: usize) {
+        self.tail_rows[self.tail_idx] = (start, end);
+        self.tail_idx = (self.tail_idx + 1) % 3;
+        if self.tail_len < 3 {
+            self.tail_len += 1;
+        }
+    }
+
+    fn ordered_tail_rows(&self) -> Vec<(usize, usize)> {
+        let mut res = Vec::with_capacity(self.tail_len);
+        if self.tail_len < 3 {
+            for k in 0..self.tail_len {
+                res.push(self.tail_rows[k]);
+            }
+        } else {
+            for k in 0..3 {
+                res.push(self.tail_rows[(self.tail_idx + k) % 3]);
+            }
+        }
+        res
+    }
+}
+
+fn is_hidden_container_tag(tag_name: &str, full_open_tag: &str) -> bool {
+    if !matches!(
+        tag_name,
+        "div" | "section" | "aside" | "nav" | "p" | "span" | "dialog" | "table" | "article"
+    ) {
+        return false;
+    }
+    if full_open_tag.ends_with("/>") {
+        return false;
+    }
+    let lower = full_open_tag.to_ascii_lowercase();
+
+    // 1. style="...display:none..."
+    if let Some(pos) = lower.find("style=") {
+        let after = &lower[pos + 6..];
+        let quote = after.bytes().next().unwrap_or(b' ');
+        let style_val = if quote == b'"' || quote == b'\'' {
+            after[1..].split(quote as char).next().unwrap_or("")
+        } else {
+            after.split_whitespace().next().unwrap_or("")
+        };
+        let compact: String = style_val.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("display:none") {
+            return true;
+        }
+    }
+
+    // 2. class="... hidden ..." (exact CSS class token match — NEVER matches `overflow-hidden` or `lg:hidden`)
+    if let Some(pos) = lower.find("class=") {
+        let after = &lower[pos + 6..];
+        let quote = after.bytes().next().unwrap_or(b' ');
+        let class_val = if quote == b'"' || quote == b'\'' {
+            after[1..].split(quote as char).next().unwrap_or("")
+        } else {
+            after.split_whitespace().next().unwrap_or("")
+        };
+        if class_val
+            .split_whitespace()
+            .any(|c| matches!(c, "hidden" | "d-none" | "is-hidden"))
+        {
+            return true;
+        }
+    }
+
+    // 3. Standalone `hidden` boolean attribute outside quoted values (never matches title="the hidden gem")
+    let bytes = lower.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            idx += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            idx += 1;
+            continue;
+        }
+        if idx + 6 <= bytes.len() && &bytes[idx..idx + 6] == b"hidden" {
+            let before_ok = idx > 0 && bytes[idx - 1].is_ascii_whitespace();
+            let after_idx = idx + 6;
+            let after_ok = after_idx >= bytes.len()
+                || matches!(bytes[after_idx], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'=');
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        idx += 1;
+    }
+    false
+}
+
 /// Lightweight, fast HTML-to-readable-text extractor that strips `<script>`, `<style>`, `<svg>`,
-/// and tags while keeping line breaks for block elements.
+/// hidden DOM containers (`hidden`, `display:none`, exact `class="hidden"`), and caps giant
+/// `<table>` blocks (first 12 + last 3 rows) so huge detail tables never starve prose conclusions.
 pub fn strip_html_to_text(html: &str, max_chars: usize) -> String {
+    strip_html_inner(html, max_chars, true)
+}
+
+fn strip_html_inner(html: &str, max_chars: usize, cap_tables: bool) -> String {
+    const TABLE_HEAD_ROWS: usize = 12;
+    const TABLE_MAX_CHARS: usize = 5_000;
+
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut out = String::with_capacity(max_chars.min(8192));
-    let mut in_tag = false;
     let mut skip_until: Option<&'static [u8]> = None;
+    let mut hidden_block: Option<(String, usize)> = None;
+    let mut tables: Vec<TableCapState> = Vec::new();
     let mut last_was_space = true;
 
-    while i < len && out.len() < max_chars * 3 {
+    while i < len && out.len() < max_chars * 4 {
         if let Some(end_tag) = skip_until {
             if i + end_tag.len() <= len
                 && bytes[i..i + end_tag.len()].eq_ignore_ascii_case(end_tag)
@@ -1835,7 +2268,7 @@ pub fn strip_html_to_text(html: &str, max_chars: usize) -> String {
         }
 
         if bytes[i] == b'<' {
-            // Check for script / style / svg / comment blocks.
+            // Check for comment / script / style / svg blocks first (always takes priority).
             if i + 4 <= len && &bytes[i..i + 4] == b"<!--" {
                 skip_until = Some(b"-->");
                 i += 4;
@@ -1857,17 +2290,116 @@ pub fn strip_html_to_text(html: &str, max_chars: usize) -> String {
                 continue;
             }
 
-            // Preserve newline for block-level tags.
-            let tag_rest = &html[i + 1..];
+            // Locate closing '>' of this tag.
+            let mut gt = i + 1;
+            while gt < len && bytes[gt] != b'>' {
+                gt += 1;
+            }
+            let tag_end = if gt < len { gt + 1 } else { len };
+            let full_tag = &html[i..tag_end];
+            let tag_rest = &html[i + 1..gt];
+            let is_closing = tag_rest.starts_with('/');
             let tag_name: String = tag_rest
+                .trim_start_matches('/')
                 .chars()
-                .take(12)
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '/')
+                .take(16)
+                .take_while(|c| c.is_ascii_alphanumeric())
                 .collect::<String>()
                 .to_ascii_lowercase();
-            let clean_tag = tag_name.trim_start_matches('/');
+
+            // Handle hidden container depth tracking.
+            if let Some((ref htag, ref mut depth)) = hidden_block {
+                if tag_name == *htag {
+                    if is_closing {
+                        *depth = depth.saturating_sub(1);
+                        if *depth == 0 {
+                            hidden_block = None;
+                        }
+                    } else if !full_tag.ends_with("/>") {
+                        *depth += 1;
+                    }
+                }
+                i = tag_end;
+                continue;
+            } else if !is_closing && is_hidden_container_tag(&tag_name, full_tag) {
+                hidden_block = Some((tag_name, 1));
+                i = tag_end;
+                continue;
+            }
+
+            // Handle table row capping (nested-safe stack, zero-alloc tail ring buffer).
+            if cap_tables {
+                if tag_name == "table" {
+                    if !is_closing && !full_tag.ends_with("/>") {
+                        tables.push(TableCapState::new());
+                    } else if is_closing {
+                        if let Some(mut tbl) = tables.pop() {
+                            if tbl.skipping_row && tbl.cur_row_start < i {
+                                tbl.record_tail_row(tbl.cur_row_start, i);
+                            }
+                            if tbl.rows_omitted > 0 {
+                                let tail = tbl.ordered_tail_rows();
+                                let omitted_middle = tbl.rows_omitted.saturating_sub(tail.len());
+                                if omitted_middle > 0 {
+                                    out.push_str(&format!(
+                                        "\n[... 已省略 {omitted_middle} 行表格明细 ...]\n"
+                                    ));
+                                }
+                                for (rs, re) in tail {
+                                    if rs < re && re <= html.len() {
+                                        let row_txt =
+                                            strip_html_inner(&html[rs..re], 400, false)
+                                                .replace('\n', " ");
+                                        let t = row_txt.trim();
+                                        if !t.is_empty() {
+                                            out.push_str(t);
+                                            out.push('\n');
+                                        }
+                                    }
+                                }
+                                last_was_space = true;
+                            }
+                        }
+                    }
+                    i = tag_end;
+                    continue;
+                } else if tag_name == "tr" {
+                    if let Some(tbl) = tables.last_mut() {
+                        if !is_closing {
+                            if tbl.skipping_row && tbl.cur_row_start < i {
+                                tbl.record_tail_row(tbl.cur_row_start, i);
+                            }
+                            tbl.rows_seen += 1;
+                            if tbl.rows_emitted >= TABLE_HEAD_ROWS
+                                || tbl.chars_emitted >= TABLE_MAX_CHARS
+                            {
+                                tbl.skipping_row = true;
+                                tbl.rows_omitted += 1;
+                                tbl.cur_row_start = i;
+                                i = tag_end;
+                                continue;
+                            } else {
+                                tbl.skipping_row = false;
+                                tbl.rows_emitted += 1;
+                            }
+                        } else if tbl.skipping_row {
+                            tbl.record_tail_row(tbl.cur_row_start, tag_end);
+                            tbl.skipping_row = false;
+                            i = tag_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if tables.iter().any(|t| t.skipping_row) {
+                i = tag_end;
+                continue;
+            }
+
+            // Preserve newline for block-level tags.
             if matches!(
-                clean_tag,
+                tag_name.as_str(),
                 "p" | "div"
                     | "br"
                     | "li"
@@ -1884,20 +2416,11 @@ pub fn strip_html_to_text(html: &str, max_chars: usize) -> String {
             {
                 out.push('\n');
                 last_was_space = true;
-            } else if matches!(clean_tag, "td" | "th") && !out.ends_with(' ') {
+            } else if matches!(tag_name.as_str(), "td" | "th") && !out.ends_with(' ') {
                 out.push_str(" | ");
                 last_was_space = true;
             }
-            in_tag = true;
-            i += 1;
-            continue;
-        }
-
-        if in_tag {
-            if bytes[i] == b'>' {
-                in_tag = false;
-            }
-            i += 1;
+            i = tag_end;
             continue;
         }
 
@@ -1905,14 +2428,24 @@ pub fn strip_html_to_text(html: &str, max_chars: usize) -> String {
         let ch = html[i..].chars().next().unwrap_or(' ');
         i += ch.len_utf8();
 
+        if hidden_block.is_some() || tables.iter().any(|t| t.skipping_row) {
+            continue;
+        }
+
         if ch.is_whitespace() {
             if !last_was_space {
                 out.push(' ');
                 last_was_space = true;
+                if let Some(tbl) = tables.last_mut() {
+                    tbl.chars_emitted += 1;
+                }
             }
         } else {
             out.push(ch);
             last_was_space = false;
+            if let Some(tbl) = tables.last_mut() {
+                tbl.chars_emitted += 1;
+            }
         }
     }
 
@@ -2038,6 +2571,45 @@ mod tests {
         assert!(text.contains("Visible"));
         assert!(text.contains("After comment"));
         assert!(!text.contains("hidden comment"));
+    }
+
+    #[test]
+    fn strip_html_skips_hidden_containers_without_breaking_overflow_hidden_or_void_input() {
+        let html = "<html><body>\
+            <input hidden name=\"csrf\" />\
+            <div class=\"overflow-hidden card\">Keep Overflow Card</div>\
+            <div class=\"hidden error-box\"><div>Failed to parse trace</div></div>\
+            <div style=\"display: none\">Secret Placeholder</div>\
+            <p>Final Visible Conclusion</p>\
+        </body></html>";
+        let text = strip_html_to_text(html, 1000);
+        assert!(text.contains("Keep Overflow Card"));
+        assert!(text.contains("Final Visible Conclusion"));
+        assert!(!text.contains("Failed to parse trace"));
+        assert!(!text.contains("Secret Placeholder"));
+    }
+
+    #[test]
+    fn strip_html_caps_giant_tables_preserving_head_tail_and_prose() {
+        let mut html = String::from("<html><body><h1>Title</h1><table>");
+        for r in 1..=25 {
+            html.push_str(&format!("<tr><td>Row-{r}</td><td>Val-{r}</td></tr>"));
+        }
+        html.push_str("</table><p>Important Final Conclusion</p></body></html>");
+        let text = strip_html_to_text(&html, 4000);
+        assert!(text.contains("Row-1"));
+        assert!(text.contains("Row-12"));
+        assert!(!text.contains("Row-15"));
+        assert!(text.contains("已省略"));
+        assert!(text.contains("Row-25"));
+        assert!(text.contains("Important Final Conclusion"));
+    }
+
+    #[test]
+    fn query_token_extraction_handles_ascii_and_chinese() {
+        let tokens = extract_query_tokens("请问这份报告里的 aclnnGroupNorm 显存峰值是多少？");
+        assert!(tokens.iter().any(|t| t == "aclnngroupnorm"));
+        assert!(tokens.iter().any(|t| t.contains("显存峰值")));
     }
 
     #[test]
