@@ -427,21 +427,6 @@
   cursor: not-allowed;
 }
 
-/* Directory summary subtitle in index tree */
-.folder-left {
-  flex-wrap: wrap;
-}
-.dir-summary-line {
-  flex-basis: 100%;
-  padding-left: 22px;
-  margin-top: 2px;
-  font-size: 12px;
-  font-weight: 400;
-  color: #8b949e;
-  line-height: 1.4;
-  white-space: normal;
-}
-
 .btn-ai-mini {
   border: 1px solid rgba(56, 139, 253, 0.45);
   background: rgba(56, 139, 253, 0.14);

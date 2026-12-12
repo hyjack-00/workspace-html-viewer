@@ -9,8 +9,10 @@
     meta: null,
     config: { collapsed_dirs: [], max_tree_depth: 2, sort: "path_asc" },
     persistedCollapsed: new Set(),
-    sessionCollapsed: new Set(),   // active collapse state when query == ""
+    sessionCollapsed: new Set(),   // active collapse state
     sessionTouched: new Set(),     // dirs toggled during current session
+    searchTouched: new Set(),      // dirs toggled while searching
+    searchCollapsed: new Set(),    // explicit collapse state while searching
     query: "",
     tokens: [],
     etag: null,
@@ -20,6 +22,60 @@
     dirSummaries: {},
     summaryTimer: null,
   };
+
+  // Hover-delayed directory detail card (shows cached summary only after dwelling on a folder)
+  let hoverCardEl = null;
+  let hoverTimer = null;
+
+  function hideDirHoverCard() {
+    if (hoverTimer) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+    if (hoverCardEl) {
+      hoverCardEl.classList.remove("visible");
+    }
+  }
+
+  function scheduleDirHoverCard(headerEl, node) {
+    hideDirHoverCard();
+    hoverTimer = setTimeout(() => {
+      hoverTimer = null;
+      if (!hoverCardEl) {
+        hoverCardEl = document.createElement("div");
+        hoverCardEl.className = "dir-hover-card";
+        document.body.appendChild(hoverCardEl);
+      }
+      hoverCardEl.textContent = "";
+
+      const pathDiv = document.createElement("div");
+      pathDiv.className = "dir-hover-path";
+      pathDiv.textContent = node.fullPath + "/";
+      hoverCardEl.appendChild(pathDiv);
+
+      const metaDiv = document.createElement("div");
+      metaDiv.className = "dir-hover-meta";
+      metaDiv.textContent = `${node.totalCount} 个 HTML · 更新于 ${formatTime(node.latestMtime)}`;
+      hoverCardEl.appendChild(metaDiv);
+
+      const summary = state.dirSummaries[node.fullPath];
+      if (summary) {
+        const sumDiv = document.createElement("div");
+        sumDiv.className = "dir-hover-summary";
+        sumDiv.textContent = summary;
+        hoverCardEl.appendChild(sumDiv);
+      }
+
+      const rect = headerEl.getBoundingClientRect();
+      const top = Math.min(rect.bottom + 6, window.innerHeight - 150);
+      const left = Math.min(Math.max(12, rect.left + 20), window.innerWidth - 376);
+      hoverCardEl.style.top = `${Math.max(8, top)}px`;
+      hoverCardEl.style.left = `${Math.max(8, left)}px`;
+      hoverCardEl.classList.add("visible");
+    }, 550);
+  }
+
+  window.addEventListener("scroll", hideDirHoverCard, { passive: true });
 
   // DOM refs
   const elMeta = document.getElementById("metaLine");
@@ -275,8 +331,9 @@
   }
 
   function isDirCollapsed(fullPath) {
-    // While searching, auto-expand everything so matches are immediately visible.
-    if (state.tokens.length > 0) return false;
+    if (state.tokens.length > 0 && state.searchTouched.has(fullPath)) {
+      return state.searchCollapsed.has(fullPath);
+    }
     if (state.sessionTouched.has(fullPath)) {
       return state.sessionCollapsed.has(fullPath);
     }
@@ -289,11 +346,22 @@
 
     const rawHref = encodePathForHref(item.entry.path);
     const viewHref = "/view/" + item.entry.path.split("/").map(encodeURIComponent).join("/");
+
+    const linkWrap = document.createElement("div");
+    linkWrap.className = "file-link-wrap";
+
+    const fileIcon = document.createElement("span");
+    fileIcon.className = "file-icon";
+    fileIcon.textContent = "📄";
+
     const a = document.createElement("a");
     a.className = "file-link";
     a.href = viewHref;
     a.title = item.entry.path;
     appendHighlighted(a, item.displayPath, state.tokens);
+
+    linkWrap.appendChild(fileIcon);
+    linkWrap.appendChild(a);
 
     const actions = document.createElement("span");
     actions.className = "file-actions";
@@ -345,7 +413,7 @@
     size.className = "file-size";
     size.textContent = formatSize(item.entry.size);
 
-    row.appendChild(a);
+    row.appendChild(linkWrap);
     row.appendChild(actions);
     row.appendChild(mtime);
     row.appendChild(size);
@@ -441,26 +509,31 @@
     chevron.className = "chevron";
     chevron.textContent = collapsed ? "▸" : "▾";
 
+    const folderIcon = document.createElement("span");
+    folderIcon.className = "folder-icon";
+    folderIcon.textContent = collapsed ? "📁" : "📂";
+
     const nameEl = document.createElement("span");
     nameEl.className = "folder-name";
     nameEl.title = node.fullPath;
     appendHighlighted(nameEl, node.name + "/", state.tokens);
 
+    const isSearching = state.tokens.length > 0;
     const countEl = document.createElement("span");
-    countEl.className = "count-pill";
-    countEl.textContent = String(node.totalCount);
+    countEl.className = isSearching ? "count-pill search-hit" : "count-pill";
+    countEl.textContent = isSearching ? `${node.totalCount} matched` : String(node.totalCount);
 
     left.appendChild(chevron);
+    left.appendChild(folderIcon);
     left.appendChild(nameEl);
     left.appendChild(countEl);
 
-    const dirSummary = state.dirSummaries[node.fullPath];
-    if (dirSummary) {
-      const sumEl = document.createElement("span");
-      sumEl.className = "dir-summary-line";
-      sumEl.textContent = dirSummary;
-      sumEl.title = dirSummary;
-      left.appendChild(sumEl);
+    let collapsedTag = null;
+    if (isSearching && collapsed) {
+      collapsedTag = document.createElement("span");
+      collapsedTag.className = "collapsed-hit-tag";
+      collapsedTag.textContent = "已折叠 · 点击展开";
+      left.appendChild(collapsedTag);
     }
 
     const right = document.createElement("div");
@@ -525,7 +598,13 @@
       mountBody();
     }
 
+    header.addEventListener("mouseenter", () => {
+      scheduleDirHoverCard(header, node);
+    });
+    header.addEventListener("mouseleave", hideDirHoverCard);
+
     header.addEventListener("click", () => {
+      hideDirHoverCard();
       const currentlyCollapsed = bodyEl === null;
       if (state.tokens.length === 0) {
         state.sessionTouched.add(node.fullPath);
@@ -534,14 +613,33 @@
         } else {
           state.sessionCollapsed.add(node.fullPath);
         }
+      } else {
+        state.searchTouched.add(node.fullPath);
+        if (currentlyCollapsed) {
+          state.searchCollapsed.delete(node.fullPath);
+        } else {
+          state.searchCollapsed.add(node.fullPath);
+        }
       }
       if (currentlyCollapsed) {
         chevron.textContent = "▾";
+        folderIcon.textContent = "📂";
+        if (collapsedTag) {
+          collapsedTag.remove();
+          collapsedTag = null;
+        }
         mountBody();
       } else {
         chevron.textContent = "▸";
+        folderIcon.textContent = "📁";
         bodyEl.remove();
         bodyEl = null;
+        if (state.tokens.length > 0 && !collapsedTag) {
+          collapsedTag = document.createElement("span");
+          collapsedTag.className = "collapsed-hit-tag";
+          collapsedTag.textContent = "已折叠 · 点击展开";
+          left.appendChild(collapsedTag);
+        }
       }
     });
 
@@ -733,6 +831,8 @@
     const raw = elSearch.value.trim().toLowerCase();
     state.query = raw;
     state.tokens = raw ? raw.split(/\s+/).filter(Boolean) : [];
+    state.searchTouched.clear();
+    state.searchCollapsed.clear();
     scheduleRender();
   });
 
@@ -765,6 +865,8 @@
         elSearch.value = "";
         state.query = "";
         state.tokens = [];
+        state.searchTouched.clear();
+        state.searchCollapsed.clear();
         scheduleRender();
       }
       state.kbIndex = -1;
@@ -802,14 +904,18 @@
   });
 
   document.getElementById("expandAllBtn").addEventListener("click", () => {
-    if (state.tokens.length > 0) return;
-    // Collect all currently visible folder paths
     const maxDepth = Number(state.config.max_tree_depth ?? 2);
-    const tree = buildTree(state.entries, maxDepth);
+    const source = state.tokens.length > 0 ? filterEntries() : state.entries;
+    const tree = buildTree(source, maxDepth);
     function visit(node) {
       for (const child of node.folders.values()) {
-        state.sessionTouched.add(child.fullPath);
-        state.sessionCollapsed.delete(child.fullPath);
+        if (state.tokens.length > 0) {
+          state.searchTouched.add(child.fullPath);
+          state.searchCollapsed.delete(child.fullPath);
+        } else {
+          state.sessionTouched.add(child.fullPath);
+          state.sessionCollapsed.delete(child.fullPath);
+        }
         visit(child);
       }
     }
@@ -818,13 +924,18 @@
   });
 
   document.getElementById("collapseAllBtn").addEventListener("click", () => {
-    if (state.tokens.length > 0) return;
     const maxDepth = Number(state.config.max_tree_depth ?? 2);
-    const tree = buildTree(state.entries, maxDepth);
+    const source = state.tokens.length > 0 ? filterEntries() : state.entries;
+    const tree = buildTree(source, maxDepth);
     function visit(node) {
       for (const child of node.folders.values()) {
-        state.sessionTouched.add(child.fullPath);
-        state.sessionCollapsed.add(child.fullPath);
+        if (state.tokens.length > 0) {
+          state.searchTouched.add(child.fullPath);
+          state.searchCollapsed.add(child.fullPath);
+        } else {
+          state.sessionTouched.add(child.fullPath);
+          state.sessionCollapsed.add(child.fullPath);
+        }
         visit(child);
       }
     }
@@ -895,12 +1006,23 @@
     }
   }
 
+  // Expose test hooks for automated frontend verification
+  window.__WHV_TEST__ = {
+    state,
+    filterEntries,
+    buildTree,
+    isDirCollapsed,
+    renderTree,
+  };
+
   // Initial load + gentle zero-bandwidth ETag auto-sync while tab is visible
-  fetchIndex(false);
-  fetchSummaries();
-  setInterval(() => {
-    if (!document.hidden && !state.pollTimer) {
-      fetchIndex(true);
-    }
-  }, 30000);
+  if (!window.__WHV_DISABLE_AUTOBOOT__) {
+    fetchIndex(false);
+    fetchSummaries();
+    setInterval(() => {
+      if (!document.hidden && !state.pollTimer) {
+        fetchIndex(true);
+      }
+    }, 30000);
+  }
 })();
