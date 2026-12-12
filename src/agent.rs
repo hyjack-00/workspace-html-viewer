@@ -1,0 +1,1214 @@
+use crate::dir_summary::DirSummaryManager;
+use crate::http::safe_resolve;
+use crate::llm::{ChatMessage, DeepSeekClient};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tracing::{info, warn};
+
+const STAGE1_SYSTEM_PROMPT: &str = "\
+你是这个网页报告的速读助手。
+读者只懂基础的计算机科学概念，不了解任何背景知识。
+请用简短、直白、易读的中文回答：先一句话说明这是什么，再列 2~4 条最核心的结论或要点，避免堆砌未解释的术语。";
+
+const STAGE2_SYSTEM_PROMPT: &str = "\
+你是后台核查助手。前面已经给出了一份基于 HTML 和目录简介的初步回答。
+请先查看该 HTML 所在目录的相关文件，必要时再查看仓库其他目录，核实初步回答是否有误或遗漏了关键信息。
+读者只懂基础的计算机科学概念，不了解任何背景知识。
+核查完成后，只输出一个合法 JSON 对象，不要输出其他文字：
+{\"needs_update\": true或false, \"updated_answer\": \"若有修正或重要补充，写出简短易读的更新内容；若初步回答已足够准确则留空\", \"summary_note\": \"一句话说明核查结果\"}";
+
+const MAX_JOBS_KEPT: usize = 80;
+const MAX_SESSIONS_KEPT: usize = 100;
+const MAX_STAGE2_ROUNDS: usize = 5;
+const STAGE2_TIMEOUT_SECS: u64 = 75;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage2Backend {
+    Auto,
+    Dsh,
+    Builtin,
+}
+
+impl Stage2Backend {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dsh" => Self::Dsh,
+            "builtin" => Self::Builtin,
+            _ => Self::Auto,
+        }
+    }
+}
+
+pub fn resolve_dsh_bin(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Ok(env_bin) = std::env::var("DSH_BIN") {
+        let p = PathBuf::from(env_bin.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("dsh");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let cand = PathBuf::from(home).join(".local/bin/dsh");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatTurn {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AnalyzeRequest {
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub html_path: Option<String>,
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub history: Vec<ChatTurn>,
+    #[serde(default)]
+    pub enable_stage2: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AnalyzeResponse {
+    pub conversation_id: String,
+    pub job_id: Option<String>,
+    pub stage1_answer: String,
+    pub stage1_ms: u64,
+    pub stage2_status: String,
+    pub stage2_backend: String,
+    pub html_path: Option<String>,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentJobView {
+    pub job_id: String,
+    pub status: String,
+    pub backend: String,
+    pub needs_update: bool,
+    pub updated_answer: String,
+    pub summary_note: String,
+    pub files_read: Vec<String>,
+    pub duration_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct AgentJob {
+    created_at_ms: u64,
+    view: AgentJobView,
+}
+
+pub struct AgentManager {
+    root: PathBuf,
+    llm: DeepSeekClient,
+    summaries: Arc<DirSummaryManager>,
+    dsh_bin: Option<PathBuf>,
+    stage2_backend: Stage2Backend,
+    jobs: RwLock<HashMap<String, AgentJob>>,
+    dsh_sessions: RwLock<HashMap<String, String>>,
+    seq: AtomicU64,
+}
+
+impl AgentManager {
+    pub fn new(
+        root: PathBuf,
+        llm: DeepSeekClient,
+        summaries: Arc<DirSummaryManager>,
+        dsh_bin: Option<PathBuf>,
+        stage2_backend: Stage2Backend,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            root,
+            llm,
+            summaries,
+            dsh_bin,
+            stage2_backend,
+            jobs: RwLock::new(HashMap::new()),
+            dsh_sessions: RwLock::new(HashMap::new()),
+            seq: AtomicU64::new(1),
+        })
+    }
+
+    pub fn dsh_bin_display(&self) -> String {
+        self.dsh_bin
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".to_string())
+    }
+
+    fn effective_stage2_backend(&self) -> &'static str {
+        match self.stage2_backend {
+            Stage2Backend::Dsh => "dsh",
+            Stage2Backend::Builtin => "builtin",
+            Stage2Backend::Auto => {
+                if self.dsh_bin.is_some() {
+                    "dsh"
+                } else {
+                    "builtin"
+                }
+            }
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.llm.is_configured()
+    }
+
+    pub fn model_name(&self) -> &str {
+        self.llm.model_name()
+    }
+
+    pub fn get_job(&self, job_id: &str) -> Option<AgentJobView> {
+        self.jobs
+            .read()
+            .unwrap()
+            .get(job_id)
+            .map(|j| j.view.clone())
+    }
+
+    pub async fn analyze(self: &Arc<Self>, req: AnalyzeRequest) -> Result<AnalyzeResponse, String> {
+        if !self.llm.is_configured() {
+            return Err(
+                "AI 助手未配置 DEEPSEEK_API_KEY（请设置环境变量或 ~/.dsh/.env）".to_string(),
+            );
+        }
+
+        let html_path = req
+            .html_path
+            .as_deref()
+            .map(|s| s.trim().trim_start_matches('/'))
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let question = if req.question.trim().is_empty() {
+            if html_path.is_some() {
+                "请帮我快速看懂这个网页报告：它是什么、核心结论是什么？".to_string()
+            } else {
+                "请帮我概览一下这个工作区里主要有哪些项目？".to_string()
+            }
+        } else {
+            req.question.trim().to_string()
+        };
+
+        // Extract HTML preview if a target file is specified.
+        let html_excerpt = if let Some(ref rel) = html_path {
+            let root = self.root.clone();
+            let rel_clone = rel.clone();
+            tokio::task::spawn_blocking(move || extract_html_text(&root, &rel_clone, 11_000))
+                .await
+                .map_err(|e| format!("读取 HTML 失败: {e}"))?
+                .ok_or_else(|| format!("无法读取文件: {rel}"))?
+        } else {
+            String::new()
+        };
+
+        let dir_context = self.summaries.format_for_prompt(html_path.as_deref());
+
+        let mut messages = Vec::new();
+        messages.push(ChatMessage {
+            role: "system".to_string(),
+            content: Some(STAGE1_SYSTEM_PROMPT.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+        });
+
+        // Include recent conversation turns (up to 6) for follow-up questions.
+        let hist_len = req.history.len();
+        let start = hist_len.saturating_sub(6);
+        for turn in &req.history[start..] {
+            let role = if turn.role == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
+            let content: String = turn.content.chars().take(1200).collect();
+            if !content.trim().is_empty() {
+                messages.push(ChatMessage {
+                    role: role.to_string(),
+                    content: Some(content),
+                    tool_calls: None,
+                    tool_call_id: None,
+                });
+            }
+        }
+
+        let mut user_content = String::new();
+        if !dir_context.is_empty() {
+            user_content.push_str("【目录树简介缓存】\n");
+            user_content.push_str(&dir_context);
+            user_content.push('\n');
+        }
+        if let Some(ref rel) = html_path {
+            user_content.push_str(&format!("【目标 HTML 路径】{rel}\n"));
+            if !html_excerpt.is_empty() {
+                user_content.push_str("【HTML 内容摘录】\n");
+                user_content.push_str(&html_excerpt);
+                user_content.push_str("\n\n");
+            }
+        }
+        user_content.push_str("【用户问题】\n");
+        user_content.push_str(&question);
+
+        messages.push(ChatMessage {
+            role: "user".to_string(),
+            content: Some(user_content),
+            tool_calls: None,
+            tool_call_id: None,
+        });
+
+        let t0 = Instant::now();
+        let reply = self
+            .llm
+            .chat_messages(&messages, None, "low", 1500)
+            .await?;
+        let stage1_ms = t0.elapsed().as_millis() as u64;
+        let stage1_answer = if reply.content.is_empty() {
+            "暂时未能生成回答，请重试。".to_string()
+        } else {
+            reply.content
+        };
+
+        let conversation_id = req
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 80)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "conv-{}-{}",
+                    now_ms(),
+                    self.seq.fetch_add(1, Ordering::Relaxed)
+                )
+            });
+
+        let should_run_stage2 = req.enable_stage2.unwrap_or(true);
+        let backend_name = self.effective_stage2_backend().to_string();
+        let (job_id, stage2_status) = if should_run_stage2 {
+            let id = format!(
+                "job-{}-{}",
+                now_ms(),
+                self.seq.fetch_add(1, Ordering::Relaxed)
+            );
+            let job = AgentJob {
+                created_at_ms: now_ms(),
+                view: AgentJobView {
+                    job_id: id.clone(),
+                    status: "running".to_string(),
+                    backend: backend_name.clone(),
+                    needs_update: false,
+                    updated_answer: String::new(),
+                    summary_note: String::new(),
+                    files_read: Vec::new(),
+                    duration_ms: 0,
+                    error: None,
+                },
+            };
+            self.insert_job(id.clone(), job);
+
+            let this = Arc::clone(self);
+            let job_id_bg = id.clone();
+            let conv_id_bg = conversation_id.clone();
+            let html_path_bg = html_path.clone();
+            let question_bg = question.clone();
+            let stage1_bg = stage1_answer.clone();
+            let dir_ctx_bg = dir_context;
+            tokio::spawn(async move {
+                this.run_stage2_job(
+                    job_id_bg,
+                    conv_id_bg,
+                    html_path_bg,
+                    question_bg,
+                    stage1_bg,
+                    dir_ctx_bg,
+                )
+                .await;
+            });
+            (Some(id), "running".to_string())
+        } else {
+            (None, "skipped".to_string())
+        };
+
+        Ok(AnalyzeResponse {
+            conversation_id,
+            job_id,
+            stage1_answer,
+            stage1_ms,
+            stage2_status,
+            stage2_backend: backend_name,
+            html_path,
+            model: self.llm.model_name().to_string(),
+        })
+    }
+
+    fn insert_job(&self, id: String, job: AgentJob) {
+        let mut guard = self.jobs.write().unwrap();
+        if guard.len() >= MAX_JOBS_KEPT {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, j)| j.created_at_ms)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(id, job);
+    }
+
+    fn update_job(&self, id: &str, f: impl FnOnce(&mut AgentJobView)) {
+        let mut guard = self.jobs.write().unwrap();
+        if let Some(j) = guard.get_mut(id) {
+            f(&mut j.view);
+        }
+    }
+
+    async fn run_stage2_job(
+        &self,
+        job_id: String,
+        conversation_id: String,
+        html_path: Option<String>,
+        question: String,
+        stage1_answer: String,
+        dir_context: String,
+    ) {
+        let t0 = Instant::now();
+        let use_dsh = matches!(self.stage2_backend, Stage2Backend::Dsh | Stage2Backend::Auto)
+            && self.dsh_bin.is_some();
+
+        let outcome = if use_dsh {
+            let dsh_res = tokio::time::timeout(
+                Duration::from_secs(STAGE2_TIMEOUT_SECS),
+                self.execute_stage2_dsh(
+                    &conversation_id,
+                    html_path.as_deref(),
+                    &question,
+                    &stage1_answer,
+                    &dir_context,
+                ),
+            )
+            .await;
+
+            match dsh_res {
+                Ok(Ok(tuple)) => Ok(Ok(("dsh", tuple))),
+                Ok(Err(e)) if self.stage2_backend == Stage2Backend::Auto => {
+                    warn!("dsh stage2 failed ({e}), falling back to builtin read-only agent");
+                    tokio::time::timeout(
+                        Duration::from_secs(STAGE2_TIMEOUT_SECS),
+                        self.execute_stage2_loop(
+                            html_path.as_deref(),
+                            &question,
+                            &stage1_answer,
+                            &dir_context,
+                        ),
+                    )
+                    .await
+                    .map(|r| r.map(|t| ("builtin", t)))
+                    .map_err(|_| ())
+                }
+                Ok(Err(e)) => Ok(Err(e)),
+                Err(_) => Err(()),
+            }
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(STAGE2_TIMEOUT_SECS),
+                self.execute_stage2_loop(
+                    html_path.as_deref(),
+                    &question,
+                    &stage1_answer,
+                    &dir_context,
+                ),
+            )
+            .await
+            .map(|r| r.map(|t| ("builtin", t)))
+            .map_err(|_| ())
+        };
+
+        let elapsed = t0.elapsed().as_millis() as u64;
+
+        match outcome {
+            Ok(Ok((backend, (needs_update, updated_answer, summary_note, files_read)))) => {
+                self.update_job(&job_id, |v| {
+                    v.status = "done".to_string();
+                    v.backend = backend.to_string();
+                    v.needs_update = needs_update;
+                    v.updated_answer = updated_answer;
+                    v.summary_note = summary_note;
+                    v.files_read = files_read;
+                    v.duration_ms = elapsed;
+                });
+            }
+            Ok(Err(e)) => {
+                warn!("stage2 job {job_id} failed: {e}");
+                self.update_job(&job_id, |v| {
+                    v.status = "error".to_string();
+                    v.error = Some(e);
+                    v.duration_ms = elapsed;
+                });
+            }
+            Err(_) => {
+                warn!("stage2 job {job_id} timed out after {STAGE2_TIMEOUT_SECS}s");
+                self.update_job(&job_id, |v| {
+                    v.status = "error".to_string();
+                    v.error = Some("后台核查超时".to_string());
+                    v.duration_ms = elapsed;
+                });
+            }
+        }
+    }
+
+    async fn execute_stage2_dsh(
+        &self,
+        conversation_id: &str,
+        html_path: Option<&str>,
+        question: &str,
+        stage1_answer: &str,
+        dir_context: &str,
+    ) -> Result<(bool, String, String, Vec<String>), String> {
+        let Some(dsh_bin) = self.dsh_bin.as_ref() else {
+            return Err("dsh binary not found".to_string());
+        };
+
+        let existing_session = self
+            .dsh_sessions
+            .read()
+            .unwrap()
+            .get(conversation_id)
+            .cloned();
+
+        let html_dir = html_path
+            .and_then(|p| Path::new(p).parent())
+            .and_then(|p| p.to_str())
+            .unwrap_or(".");
+
+        let mut task_prompt = String::new();
+        task_prompt.push_str(STAGE2_SYSTEM_PROMPT);
+        task_prompt.push_str("\n\n");
+        if let Some(p) = html_path {
+            task_prompt.push_str(&format!(
+                "目标 HTML：{p}\n优先检查目录：{}\n\n",
+                if html_dir.is_empty() { "." } else { html_dir }
+            ));
+        }
+        if existing_session.is_none() && !dir_context.is_empty() {
+            task_prompt.push_str("已知目录简介：\n");
+            task_prompt.push_str(dir_context);
+            task_prompt.push('\n');
+        }
+        task_prompt.push_str(&format!("用户问题：{question}\n\n"));
+        task_prompt.push_str(&format!("第一阶段初步回答：\n{stage1_answer}\n\n"));
+        task_prompt.push_str(
+            "请快速只读检查该目录及必要的相关文件，核实初步回答是否准确完整，最后只输出要求格式的 JSON 对象。",
+        );
+
+        let mut cmd = Command::new(dsh_bin);
+        cmd.current_dir(&self.root)
+            .arg("headless")
+            .arg("--json")
+            .arg("--permission-mode")
+            .arg("read-only")
+            .arg("--approval-policy")
+            .arg("never");
+        if let Some(ref sid) = existing_session {
+            cmd.arg("--session-id").arg(sid);
+        }
+        cmd.arg("-")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动 dsh 失败: {e}"))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(task_prompt.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+
+        let output = child
+            .wait_with_output()
+            .await
+            .map_err(|e| format!("等待 dsh 结束失败: {e}"))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut captured_session_id: Option<String> = None;
+        let mut final_text = String::new();
+        let mut streamed_text = String::new();
+        let mut files_read: Vec<String> = Vec::new();
+
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if let Some(sid) = v.get("sessionId").and_then(|s| s.as_str()) {
+                if !sid.is_empty() {
+                    captured_session_id = Some(sid.to_string());
+                }
+            }
+            match v.get("type").and_then(|t| t.as_str()) {
+                Some("final") => {
+                    if let Some(t) = v.get("text").and_then(|s| s.as_str()) {
+                        final_text = t.to_string();
+                    }
+                }
+                Some("text") => {
+                    if let Some(t) = v.get("text").and_then(|s| s.as_str()) {
+                        streamed_text.push_str(t);
+                    }
+                }
+                Some("tool_call") | Some("tool_use") => {
+                    if let Some(p) = v
+                        .pointer("/input/path")
+                        .or_else(|| v.pointer("/arguments/path"))
+                        .and_then(|s| s.as_str())
+                    {
+                        let s = p.to_string();
+                        if !files_read.contains(&s) && files_read.len() < 20 {
+                            files_read.push(s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(sid) = captured_session_id {
+            let mut guard = self.dsh_sessions.write().unwrap();
+            if guard.len() >= MAX_SESSIONS_KEPT {
+                guard.clear();
+            }
+            info!("bound conversation {conversation_id} -> dsh session {sid}");
+            guard.insert(conversation_id.to_string(), sid);
+        }
+
+        let answer_text = if !final_text.trim().is_empty() {
+            final_text
+        } else {
+            streamed_text
+        };
+
+        if !output.status.success() && answer_text.trim().is_empty() {
+            let stderr_preview: String = String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .take(240)
+                .collect();
+            return Err(format!("dsh 退出码 {}: {stderr_preview}", output.status));
+        }
+
+        let (needs_update, updated_answer, summary_note) = parse_stage2_result(&answer_text);
+        Ok((needs_update, updated_answer, summary_note, files_read))
+    }
+
+    async fn execute_stage2_loop(
+        &self,
+        html_path: Option<&str>,
+        question: &str,
+        stage1_answer: &str,
+        dir_context: &str,
+    ) -> Result<(bool, String, String, Vec<String>), String> {
+        let tools = stage2_tool_definitions();
+
+        let html_dir = html_path
+            .and_then(|p| Path::new(p).parent())
+            .and_then(|p| p.to_str())
+            .unwrap_or("");
+
+        let mut prompt = String::new();
+        if let Some(p) = html_path {
+            prompt.push_str(&format!(
+                "目标 HTML：{p}\nHTML 所在目录：{}\n\n",
+                if html_dir.is_empty() { "." } else { html_dir }
+            ));
+        } else {
+            prompt.push_str("目标：整个工作区根目录 `.`\n\n");
+        }
+        if !dir_context.is_empty() {
+            prompt.push_str("已知目录简介：\n");
+            prompt.push_str(dir_context);
+            prompt.push('\n');
+        }
+        prompt.push_str(&format!("用户问题：{question}\n\n"));
+        prompt.push_str(&format!("第一阶段初步回答：\n{stage1_answer}\n\n"));
+        prompt.push_str(
+            "请先用工具查看 HTML 所在目录（若有），必要时再按需查看仓库其他位置，核实上述回答是否完整准确，然后按 JSON 格式输出最终核查结果。",
+        );
+
+        let mut messages = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: Some(STAGE2_SYSTEM_PROMPT.to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: Some(prompt),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ];
+
+        let mut files_read: Vec<String> = Vec::new();
+        let mut final_text = String::new();
+
+        for round in 0..=MAX_STAGE2_ROUNDS {
+            let allow_tools = round < MAX_STAGE2_ROUNDS;
+            let reply = self
+                .llm
+                .chat_messages(
+                    &messages,
+                    if allow_tools { Some(&tools) } else { None },
+                    "low",
+                    2000,
+                )
+                .await?;
+
+            if reply.tool_calls.is_empty() || !allow_tools {
+                final_text = reply.content;
+                break;
+            }
+
+            messages.push(ChatMessage {
+                role: "assistant".to_string(),
+                content: if reply.content.is_empty() {
+                    None
+                } else {
+                    Some(reply.content)
+                },
+                tool_calls: Some(reply.tool_calls.clone()),
+                tool_call_id: None,
+            });
+
+            for call in &reply.tool_calls {
+                let root = self.root.clone();
+                let name = call.function.name.clone();
+                let args = call.function.arguments.clone();
+                let (tool_out, touched_file) =
+                    tokio::task::spawn_blocking(move || run_readonly_tool(&root, &name, &args))
+                        .await
+                        .unwrap_or_else(|e| (format!("tool error: {e}"), None));
+
+                if let Some(f) = touched_file {
+                    if !files_read.contains(&f) && files_read.len() < 20 {
+                        files_read.push(f);
+                    }
+                }
+                messages.push(ChatMessage {
+                    role: "tool".to_string(),
+                    content: Some(tool_out),
+                    tool_calls: None,
+                    tool_call_id: Some(call.id.clone()),
+                });
+            }
+        }
+
+        let (needs_update, updated_answer, summary_note) = parse_stage2_result(&final_text);
+        Ok((needs_update, updated_answer, summary_note, files_read))
+    }
+}
+
+fn stage2_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "description": "List files and subdirectories in a relative directory under workspace root (use '.' for root).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative directory path" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a text/code/markdown/json file under workspace root (read-only, truncated to max_chars).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative file path" },
+                        "max_chars": { "type": "integer", "description": "Max characters to read (default 5000, max 8000)" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "search_files",
+                "description": "Search for a keyword (case-insensitive) in text files under a relative directory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "dir": { "type": "string", "description": "Relative directory path to search in" },
+                        "query": { "type": "string", "description": "Keyword to search for" }
+                    },
+                    "required": ["dir", "query"]
+                }
+            }
+        }),
+    ]
+}
+
+fn resolve_tool_path(root: &Path, raw: &str, allow_root: bool) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        return if allow_root {
+            Some(root.to_path_buf())
+        } else {
+            None
+        };
+    }
+    if trimmed.contains('\0') || trimmed.contains('\\') {
+        return None;
+    }
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                if let Some(s) = seg.to_str() {
+                    if is_blocked_segment(s) {
+                        return None;
+                    }
+                }
+            }
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let canon = fs::canonicalize(root.join(trimmed)).ok()?;
+    if !canon.starts_with(root) {
+        return None;
+    }
+    if let Ok(rel) = canon.strip_prefix(root) {
+        for comp in rel.components() {
+            if let Component::Normal(seg) = comp {
+                if let Some(s) = seg.to_str() {
+                    if is_blocked_segment(s) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(canon)
+}
+
+fn is_blocked_segment(seg: &str) -> bool {
+    seg.starts_with(".viewer")
+        || seg == ".git"
+        || seg == ".env"
+        || seg.ends_with(".env")
+        || seg.contains("secret")
+}
+
+fn run_readonly_tool(root: &Path, name: &str, args_json: &str) -> (String, Option<String>) {
+    let args: Value = serde_json::from_str(args_json).unwrap_or(Value::Null);
+    match name {
+        "list_dir" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let Some(dir) = resolve_tool_path(root, rel, true) else {
+                return ("路径无效或不在工作区范围内".to_string(), None);
+            };
+            let Ok(rd) = fs::read_dir(&dir) else {
+                return ("无法读取该目录".to_string(), None);
+            };
+            let mut entries: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if is_blocked_segment(&n) {
+                        return None;
+                    }
+                    let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    Some(if is_dir { format!("{n}/") } else { n })
+                })
+                .collect();
+            entries.sort();
+            let total = entries.len();
+            entries.truncate(60);
+            let mut out = entries.join("\n");
+            if total > 60 {
+                out.push_str(&format!("\n... (共 {total} 项，仅显示前 60 项)"));
+            }
+            (out, None)
+        }
+        "read_file" => {
+            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let max_chars = args
+                .get("max_chars")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5000)
+                .clamp(200, 8000) as usize;
+            let Some(file_path) = resolve_tool_path(root, rel, false) else {
+                return ("文件路径无效或不允许读取".to_string(), None);
+            };
+            if !file_path.is_file() {
+                return ("目标不是普通文件".to_string(), None);
+            }
+            let Ok(mut f) = fs::File::open(&file_path) else {
+                return ("无法打开文件".to_string(), None);
+            };
+            let mut buf = vec![0u8; 64 * 1024];
+            let Ok(n) = std::io::Read::read(&mut f, &mut buf) else {
+                return ("读取文件失败".to_string(), None);
+            };
+            buf.truncate(n);
+            if buf.iter().take(1024).any(|&b| b == 0) {
+                return ("跳过二进制文件".to_string(), None);
+            }
+            let raw_text = String::from_utf8_lossy(&buf);
+            let cleaned = if rel.ends_with(".html") || rel.ends_with(".htm") {
+                strip_html_to_text(&raw_text, max_chars)
+            } else {
+                raw_text.chars().take(max_chars).collect()
+            };
+            let rel_clean = file_path
+                .strip_prefix(root)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| rel.to_string());
+            (cleaned, Some(rel_clean))
+        }
+        "search_files" => {
+            let rel = args.get("dir").and_then(|v| v.as_str()).unwrap_or(".");
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if query.is_empty() {
+                return ("查询词不能为空".to_string(), None);
+            }
+            let Some(dir) = resolve_tool_path(root, rel, true) else {
+                return ("目录路径无效".to_string(), None);
+            };
+            let q_lower = query.to_ascii_lowercase();
+            let mut matches = Vec::new();
+            let mut visited = 0usize;
+            search_dir_bounded(root, &dir, &q_lower, 0, &mut visited, &mut matches);
+            if matches.is_empty() {
+                (format!("在 {rel} 中未找到 `{query}`"), None)
+            } else {
+                (matches.join("\n"), None)
+            }
+        }
+        _ => (format!("未知工具: {name}"), None),
+    }
+}
+
+fn search_dir_bounded(
+    root: &Path,
+    dir: &Path,
+    q_lower: &str,
+    depth: usize,
+    visited: &mut usize,
+    matches: &mut Vec<String>,
+) {
+    if depth > 3 || *visited >= 120 || matches.len() >= 15 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if *visited >= 120 || matches.len() >= 15 {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_blocked_segment(&name)
+            || matches!(
+                name.as_str(),
+                "node_modules" | "target" | ".venv" | "__pycache__" | ".cache"
+            )
+        {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            search_dir_bounded(root, &path, q_lower, depth + 1, visited, matches);
+        } else if ft.is_file() {
+            *visited += 1;
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > 200_000 {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(root)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            for (idx, line) in content.lines().enumerate() {
+                if line.to_ascii_lowercase().contains(q_lower) {
+                    let snippet: String = line.trim().chars().take(120).collect();
+                    matches.push(format!("{rel}:{}: {snippet}", idx + 1));
+                    if matches.len() >= 15 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Stage2Json {
+    #[serde(default)]
+    needs_update: bool,
+    #[serde(default)]
+    updated_answer: String,
+    #[serde(default)]
+    summary_note: String,
+}
+
+fn parse_stage2_result(raw: &str) -> (bool, String, String) {
+    let trimmed = raw.trim();
+    let candidate = if let (Some(s), Some(e)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if e > s {
+            &trimmed[s..=e]
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    if let Ok(parsed) = serde_json::from_str::<Stage2Json>(candidate) {
+        let updated = parsed.updated_answer.trim().to_string();
+        let needs = parsed.needs_update && !updated.is_empty();
+        let note = parsed.summary_note.trim().to_string();
+        return (needs, updated, note);
+    }
+    if trimmed.is_empty() {
+        (false, String::new(), "已完成后台核查".to_string())
+    } else {
+        (
+            true,
+            trimmed.chars().take(2000).collect(),
+            "后台核查补充了更多细节".to_string(),
+        )
+    }
+}
+
+pub fn extract_html_text(root: &Path, rel_path: &str, max_chars: usize) -> Option<String> {
+    let full = safe_resolve(root, rel_path)?;
+    if !full.is_file() {
+        return None;
+    }
+    let mut f = fs::File::open(full).ok()?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let n = std::io::Read::read(&mut f, &mut buf).ok()?;
+    buf.truncate(n);
+    let raw = String::from_utf8_lossy(&buf);
+    Some(strip_html_to_text(&raw, max_chars))
+}
+
+/// Lightweight, fast HTML-to-readable-text extractor that strips `<script>`, `<style>`, `<svg>`,
+/// and tags while keeping line breaks for block elements.
+pub fn strip_html_to_text(html: &str, max_chars: usize) -> String {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(max_chars.min(8192));
+    let mut in_tag = false;
+    let mut skip_until: Option<&'static [u8]> = None;
+    let mut last_was_space = true;
+
+    while i < len && out.len() < max_chars * 3 {
+        if let Some(end_tag) = skip_until {
+            if bytes[i] == b'<'
+                && i + end_tag.len() <= len
+                && bytes[i..i + end_tag.len()].eq_ignore_ascii_case(end_tag)
+            {
+                i += end_tag.len();
+                while i < len && bytes[i] != b'>' {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+                skip_until = None;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'<' {
+            // Check for script / style / svg / comment blocks.
+            if i + 4 <= len && &bytes[i..i + 4] == b"<!--" {
+                skip_until = Some(b"-->");
+                i += 4;
+                continue;
+            }
+            if i + 7 <= len && bytes[i..i + 7].eq_ignore_ascii_case(b"<script") {
+                skip_until = Some(b"</script");
+                i += 7;
+                continue;
+            }
+            if i + 6 <= len && bytes[i..i + 6].eq_ignore_ascii_case(b"<style") {
+                skip_until = Some(b"</style");
+                i += 6;
+                continue;
+            }
+            if i + 4 <= len && bytes[i..i + 4].eq_ignore_ascii_case(b"<svg") {
+                skip_until = Some(b"</svg");
+                i += 4;
+                continue;
+            }
+
+            // Preserve newline for block-level tags.
+            let tag_rest = &html[i + 1..];
+            let tag_name: String = tag_rest
+                .chars()
+                .take(12)
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '/')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let clean_tag = tag_name.trim_start_matches('/');
+            if matches!(
+                clean_tag,
+                "p" | "div"
+                    | "br"
+                    | "li"
+                    | "tr"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "section"
+                    | "article"
+                    | "title"
+                    | "pre"
+            ) && !out.ends_with('\n')
+            {
+                out.push('\n');
+                last_was_space = true;
+            } else if matches!(clean_tag, "td" | "th") && !out.ends_with(' ') {
+                out.push_str(" | ");
+                last_was_space = true;
+            }
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+
+        if in_tag {
+            if bytes[i] == b'>' {
+                in_tag = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Decode UTF-8 char safely.
+        let ch = html[i..].chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+
+        if ch.is_whitespace() {
+            if !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_was_space = false;
+        }
+    }
+
+    let decoded = out
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+
+    let mut lines = Vec::new();
+    for line in decoded.lines() {
+        let t = line.trim();
+        if !t.is_empty() {
+            lines.push(t);
+        }
+    }
+    let joined = lines.join("\n");
+    joined.chars().take(max_chars).collect()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_html_removes_scripts_and_keeps_headings() {
+        let html = "<html><head><title>Report</title><style>body{color:red}</style></head>\
+                    <body><h1>Summary</h1><script>alert(1)</script><p>Pass &amp; Fail</p></body></html>";
+        let text = strip_html_to_text(html, 500);
+        assert!(text.contains("Report"));
+        assert!(text.contains("Summary"));
+        assert!(text.contains("Pass & Fail"));
+        assert!(!text.contains("alert(1)"));
+        assert!(!text.contains("color:red"));
+    }
+
+    #[test]
+    fn parse_stage2_json_handles_fences() {
+        let raw = "```json\n{\"needs_update\": true, \"updated_answer\": \"更正后的结论\", \"summary_note\": \"核查了 README\"}\n```";
+        let (needs, ans, note) = parse_stage2_result(raw);
+        assert!(needs);
+        assert_eq!(ans, "更正后的结论");
+        assert_eq!(note, "核查了 README");
+    }
+}

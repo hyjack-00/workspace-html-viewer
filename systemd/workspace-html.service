@@ -1,11 +1,11 @@
 [Unit]
-Description=Workspace HTML Viewer
+Description=Workspace HTML Viewer (Rust)
 After=network.target
 
 [Service]
 Type=simple
 WorkingDirectory=/workspace/workspace-html-viewer
-ExecStart=/usr/bin/python3 /workspace/workspace-html-viewer/workspace_html_server.py --root /workspace --host 127.0.0.1 --port 8001 --scan-interval 60
+ExecStart=/workspace/workspace-html-viewer/target/release/workspace-html-viewer --root /workspace --host 127.0.0.1 --port 8001 --scan-interval 60
 Restart=always
 RestartSec=3
 

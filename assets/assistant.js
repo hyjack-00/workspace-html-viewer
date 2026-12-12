@@ -1,0 +1,601 @@
+(() => {
+  "use strict";
+
+  const state = {
+    open: false,
+    htmlPath: null,
+    conversationId: null,
+    busy: false,
+    history: [], // [{role, content}]
+    activePolls: new Set(),
+  };
+
+  function storageKey(htmlPath) {
+    return "whv_chat_v1:" + (htmlPath || "__workspace__");
+  }
+
+  function saveSession() {
+    try {
+      const payload = {
+        conversationId: state.conversationId,
+        history: state.history.slice(-24),
+      };
+      sessionStorage.setItem(storageKey(state.htmlPath), JSON.stringify(payload));
+    } catch (_e) {}
+  }
+
+  function restoreSession() {
+    state.conversationId = null;
+    state.history = [];
+    state.activePolls.clear();
+    if (!messagesEl) return;
+    messagesEl.textContent = "";
+    try {
+      const raw = sessionStorage.getItem(storageKey(state.htmlPath));
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.history) && parsed.history.length > 0) {
+          state.conversationId = parsed.conversationId || null;
+          state.history = parsed.history.slice(-24);
+          for (const turn of state.history) {
+            if (turn.role === "user") {
+              appendUserBubble(turn.content);
+            } else {
+              const div = document.createElement("div");
+              div.className = "ai-msg ai-msg-assistant";
+              div.appendChild(renderSafeMarkdown(turn.content));
+              messagesEl.appendChild(div);
+            }
+          }
+          scrollMessagesToBottom();
+          return;
+        }
+      }
+    } catch (_e) {}
+    messagesEl.appendChild(buildWelcomeCard());
+  }
+
+  let fabEl = null;
+  let drawerEl = null;
+  let ctxBarEl = null;
+  let ctxPathEl = null;
+  let messagesEl = null;
+  let inputEl = null;
+  let sendBtnEl = null;
+
+  function encodePathSegments(relPath) {
+    return relPath.split("/").map(encodeURIComponent).join("/");
+  }
+
+  function appendInlineMarkdown(parent, text) {
+    const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+    let last = 0;
+    let m;
+    while ((m = tokenRe.exec(text)) !== null) {
+      if (m.index > last) {
+        parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+      }
+      const tok = m[0];
+      if (tok.startsWith("**") && tok.endsWith("**")) {
+        const strong = document.createElement("strong");
+        strong.textContent = tok.slice(2, -2);
+        parent.appendChild(strong);
+      } else if (tok.startsWith("`") && tok.endsWith("`")) {
+        const code = document.createElement("code");
+        code.textContent = tok.slice(1, -1);
+        parent.appendChild(code);
+      }
+      last = m.index + tok.length;
+    }
+    if (last < text.length) {
+      parent.appendChild(document.createTextNode(text.slice(last)));
+    }
+  }
+
+  function renderSafeMarkdown(text) {
+    const wrap = document.createElement("div");
+    wrap.className = "ai-md";
+    const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
+    let ul = null;
+
+    const flushList = () => {
+      if (ul) {
+        wrap.appendChild(ul);
+        ul = null;
+      }
+    };
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) {
+        flushList();
+        continue;
+      }
+      if (/^#{1,4}\s+/.test(line)) {
+        flushList();
+        const h = document.createElement("h4");
+        appendInlineMarkdown(h, line.replace(/^#{1,4}\s+/, ""));
+        wrap.appendChild(h);
+        continue;
+      }
+      if (/^([-*•]|\d+\.)\s+/.test(line)) {
+        if (!ul) ul = document.createElement("ul");
+        const li = document.createElement("li");
+        appendInlineMarkdown(li, line.replace(/^([-*•]|\d+\.)\s+/, ""));
+        ul.appendChild(li);
+        continue;
+      }
+      flushList();
+      const p = document.createElement("p");
+      appendInlineMarkdown(p, line);
+      wrap.appendChild(p);
+    }
+    flushList();
+    return wrap;
+  }
+
+  function scrollMessagesToBottom() {
+    if (messagesEl) {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+  }
+
+  function setDrawerOpen(nextOpen) {
+    state.open = Boolean(nextOpen);
+    if (!drawerEl || !fabEl) return;
+    drawerEl.classList.toggle("collapsed", !state.open);
+    fabEl.classList.toggle("hidden", state.open);
+    if (state.open && inputEl) {
+      setTimeout(() => inputEl.focus(), 120);
+    }
+  }
+
+  function updateContextBar() {
+    if (!ctxBarEl || !ctxPathEl) return;
+    if (state.htmlPath) {
+      ctxBarEl.hidden = false;
+      ctxPathEl.textContent = state.htmlPath;
+      ctxPathEl.title = state.htmlPath;
+    } else {
+      ctxBarEl.hidden = true;
+      ctxPathEl.textContent = "";
+    }
+  }
+
+  function clearConversation() {
+    state.conversationId = null;
+    state.history = [];
+    state.activePolls.clear();
+    try {
+      sessionStorage.removeItem(storageKey(state.htmlPath));
+    } catch (_e) {}
+    if (!messagesEl) return;
+    messagesEl.textContent = "";
+    messagesEl.appendChild(buildWelcomeCard());
+  }
+
+  function buildWelcomeCard() {
+    const card = document.createElement("div");
+    card.className = "ai-welcome";
+
+    const title = document.createElement("div");
+    title.className = "ai-welcome-title";
+    title.textContent = "速读助手";
+    card.appendChild(title);
+
+    const desc = document.createElement("div");
+    desc.textContent = state.htmlPath
+      ? "我会先快速读懂这份网页并给你简短结论，同时在后台按需核查仓库里的相关文件。"
+      : "点任意 HTML 右侧的「AI」按钮，或直接在这里提问，我会先给出简短答复并在后台核查仓库。";
+    card.appendChild(desc);
+
+    const chips = document.createElement("div");
+    chips.className = "ai-quick-row";
+
+    const prompts = state.htmlPath
+      ? [
+          "这个网页主要讲了什么？",
+          "核心结论和关键数据是什么？",
+          "用零背景的话解释这里的专业词",
+        ]
+      : [
+          "这个工作区主要有哪些项目？",
+          "这些目录之间有什么区别？",
+        ];
+
+    for (const text of prompts) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ai-chip";
+      btn.textContent = text;
+      btn.addEventListener("click", () => sendQuestion(text));
+      chips.appendChild(btn);
+    }
+    card.appendChild(chips);
+    return card;
+  }
+
+  function appendUserBubble(text) {
+    const div = document.createElement("div");
+    div.className = "ai-msg ai-msg-user";
+    div.textContent = text;
+    messagesEl.appendChild(div);
+    scrollMessagesToBottom();
+  }
+
+  function appendLoadingBubble() {
+    const div = document.createElement("div");
+    div.className = "ai-msg ai-msg-assistant";
+    const row = document.createElement("div");
+    row.className = "ai-stage-meta";
+    row.style.marginTop = "0";
+    row.style.paddingTop = "0";
+    row.style.borderTop = "0";
+    const dot = document.createElement("span");
+    dot.className = "ai-pulse";
+    const label = document.createElement("span");
+    label.textContent = "正在快速阅读…";
+    row.appendChild(dot);
+    row.appendChild(label);
+    div.appendChild(row);
+    messagesEl.appendChild(div);
+    scrollMessagesToBottom();
+    return div;
+  }
+
+  function buildFilesDetails(files) {
+    if (!Array.isArray(files) || files.length === 0) return null;
+    const details = document.createElement("details");
+    details.className = "ai-files-details";
+    const summary = document.createElement("summary");
+    summary.textContent = `查看后台核查的 ${files.length} 个文件`;
+    details.appendChild(summary);
+    const ul = document.createElement("ul");
+    ul.className = "ai-files-list";
+    for (const f of files) {
+      const li = document.createElement("li");
+      li.textContent = f;
+      ul.appendChild(li);
+    }
+    details.appendChild(ul);
+    return details;
+  }
+
+  function pollStage2(jobId, metaRow, bubbleEl) {
+    state.activePolls.add(jobId);
+    let attempts = 0;
+
+    const tick = async () => {
+      if (!state.activePolls.has(jobId)) return;
+      attempts += 1;
+      try {
+        const res = await fetch(`/api/agent/job/${encodeURIComponent(jobId)}`, {
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          state.activePolls.delete(jobId);
+          return;
+        }
+        const job = await res.json();
+        if (job.status === "running" && attempts < 45) {
+          setTimeout(tick, 1600);
+          return;
+        }
+        state.activePolls.delete(jobId);
+        metaRow.textContent = "";
+
+        if (job.status === "done") {
+          if (job.needs_update && job.updated_answer) {
+            const noteSpan = document.createElement("span");
+            noteSpan.textContent = job.summary_note
+              ? `后台核查完成：${job.summary_note}`
+              : "后台核查完成，已补充修正";
+            metaRow.appendChild(noteSpan);
+
+            const card = document.createElement("div");
+            card.className = "ai-stage2-card";
+            const t = document.createElement("div");
+            t.className = "ai-stage2-title";
+            t.textContent = "后台核查补充与修正";
+            card.appendChild(t);
+            card.appendChild(renderSafeMarkdown(job.updated_answer));
+
+            const filesEl = buildFilesDetails(job.files_read);
+            if (filesEl) card.appendChild(filesEl);
+            bubbleEl.appendChild(card);
+
+            state.history.push({
+              role: "assistant",
+              content: `[后台核查补充] ${job.updated_answer}`,
+            });
+            saveSession();
+            scrollMessagesToBottom();
+          } else {
+            const okSpan = document.createElement("span");
+            okSpan.textContent = job.summary_note
+              ? `已核对仓库：${job.summary_note}`
+              : "已核对仓库内容，结论一致";
+            metaRow.appendChild(okSpan);
+            const filesEl = buildFilesDetails(job.files_read);
+            if (filesEl) bubbleEl.appendChild(filesEl);
+          }
+        } else {
+          const muted = document.createElement("span");
+          muted.textContent = "后台核查未完成（已保留初步结论）";
+          metaRow.appendChild(muted);
+        }
+      } catch (_err) {
+        if (attempts < 45 && state.activePolls.has(jobId)) {
+          setTimeout(tick, 2200);
+        } else {
+          state.activePolls.delete(jobId);
+        }
+      }
+    };
+
+    setTimeout(tick, 1400);
+  }
+
+  async function sendQuestion(rawQuestion) {
+    const q = String(rawQuestion || "").trim();
+    if (!q || state.busy) return;
+
+    state.busy = true;
+    if (sendBtnEl) sendBtnEl.disabled = true;
+
+    // Remove welcome card on first real message if it's the only child.
+    if (
+      messagesEl.children.length === 1 &&
+      messagesEl.firstElementChild.classList.contains("ai-welcome")
+    ) {
+      messagesEl.textContent = "";
+    }
+
+    appendUserBubble(q);
+    const loadingBubble = appendLoadingBubble();
+
+    const historySnapshot = state.history.slice(-6);
+    state.history.push({ role: "user", content: q });
+
+    try {
+      const res = await fetch("/api/agent/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          conversation_id: state.conversationId,
+          html_path: state.htmlPath,
+          question: q,
+          history: historySnapshot,
+          enable_stage2: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      loadingBubble.textContent = "";
+
+      if (!res.ok) {
+        const err = document.createElement("div");
+        err.className = "ai-error";
+        err.textContent = data.error || `请求失败 (${res.status})`;
+        loadingBubble.appendChild(err);
+      } else {
+        if (data.conversation_id) {
+          state.conversationId = data.conversation_id;
+        }
+        loadingBubble.appendChild(renderSafeMarkdown(data.stage1_answer));
+        state.history.push({ role: "assistant", content: data.stage1_answer });
+        saveSession();
+
+        const metaRow = document.createElement("div");
+        metaRow.className = "ai-stage-meta";
+        const sec = ((data.stage1_ms || 0) / 1000).toFixed(1);
+
+        if (data.job_id && data.stage2_status === "running") {
+          const dot = document.createElement("span");
+          dot.className = "ai-pulse";
+          const txt = document.createElement("span");
+          txt.textContent = `速读 ${sec}s · 后台核对仓库中…`;
+          metaRow.appendChild(dot);
+          metaRow.appendChild(txt);
+          loadingBubble.appendChild(metaRow);
+          pollStage2(data.job_id, metaRow, loadingBubble);
+        } else {
+          const txt = document.createElement("span");
+          txt.textContent = `速读 ${sec}s`;
+          metaRow.appendChild(txt);
+          loadingBubble.appendChild(metaRow);
+        }
+      }
+    } catch (err) {
+      loadingBubble.textContent = "";
+      const errBox = document.createElement("div");
+      errBox.className = "ai-error";
+      errBox.textContent = `网络错误: ${err && err.message ? err.message : err}`;
+      loadingBubble.appendChild(errBox);
+    } finally {
+      state.busy = false;
+      if (sendBtnEl) sendBtnEl.disabled = false;
+      scrollMessagesToBottom();
+    }
+  }
+
+  function mountWidget() {
+    fabEl = document.createElement("button");
+    fabEl.type = "button";
+    fabEl.className = "ai-fab";
+    fabEl.setAttribute("aria-label", "打开 AI 速读助手");
+    const fabDot = document.createElement("span");
+    fabDot.className = "ai-fab-dot";
+    const fabTxt = document.createElement("span");
+    fabTxt.textContent = "AI 速读";
+    fabEl.appendChild(fabDot);
+    fabEl.appendChild(fabTxt);
+    fabEl.addEventListener("click", () => setDrawerOpen(true));
+
+    drawerEl = document.createElement("aside");
+    drawerEl.className = "ai-drawer collapsed";
+    drawerEl.setAttribute("aria-label", "AI 速读助手");
+
+    // Header
+    const header = document.createElement("div");
+    header.className = "ai-header";
+    const hTitle = document.createElement("div");
+    hTitle.className = "ai-header-title";
+    const hText = document.createElement("span");
+    hText.textContent = "AI 速读助手";
+    const hBadge = document.createElement("span");
+    hBadge.className = "ai-header-badge";
+    hBadge.textContent = "Flash";
+    hTitle.appendChild(hText);
+    hTitle.appendChild(hBadge);
+
+    const hActions = document.createElement("div");
+    hActions.className = "ai-header-actions";
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "ai-icon-btn";
+    clearBtn.title = "清空对话";
+    clearBtn.textContent = "↺";
+    clearBtn.addEventListener("click", clearConversation);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "ai-icon-btn";
+    closeBtn.title = "收起悬浮窗";
+    closeBtn.textContent = "—";
+    closeBtn.addEventListener("click", () => setDrawerOpen(false));
+
+    hActions.appendChild(clearBtn);
+    hActions.appendChild(closeBtn);
+    header.appendChild(hTitle);
+    header.appendChild(hActions);
+
+    // Context bar
+    ctxBarEl = document.createElement("div");
+    ctxBarEl.className = "ai-context-bar";
+    ctxBarEl.hidden = true;
+    ctxPathEl = document.createElement("span");
+    ctxPathEl.className = "ai-context-path";
+    const clearCtxBtn = document.createElement("button");
+    clearCtxBtn.type = "button";
+    clearCtxBtn.className = "ai-context-clear";
+    clearCtxBtn.textContent = "切换全部";
+    clearCtxBtn.addEventListener("click", () => {
+      state.htmlPath = null;
+      updateContextBar();
+      clearConversation();
+    });
+    ctxBarEl.appendChild(ctxPathEl);
+    ctxBarEl.appendChild(clearCtxBtn);
+
+    // Messages
+    messagesEl = document.createElement("div");
+    messagesEl.className = "ai-messages";
+    messagesEl.appendChild(buildWelcomeCard());
+
+    // Input bar
+    const inputArea = document.createElement("form");
+    inputArea.className = "ai-input-area";
+    inputEl = document.createElement("textarea");
+    inputEl.className = "ai-textarea";
+    inputEl.rows = 1;
+    inputEl.placeholder = "提问，Enter 发送…";
+    inputEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        const v = inputEl.value;
+        inputEl.value = "";
+        sendQuestion(v);
+      }
+    });
+
+    sendBtnEl = document.createElement("button");
+    sendBtnEl.type = "submit";
+    sendBtnEl.className = "ai-send-btn";
+    sendBtnEl.textContent = "发送";
+    inputArea.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const v = inputEl.value;
+      inputEl.value = "";
+      sendQuestion(v);
+    });
+    inputArea.appendChild(inputEl);
+    inputArea.appendChild(sendBtnEl);
+
+    drawerEl.appendChild(header);
+    drawerEl.appendChild(ctxBarEl);
+    drawerEl.appendChild(messagesEl);
+    drawerEl.appendChild(inputArea);
+
+    document.body.appendChild(fabEl);
+    document.body.appendChild(drawerEl);
+  }
+
+  function initViewerShellIfPresent() {
+    const frame = document.getElementById("reportFrame");
+    if (!frame) return;
+    const prefix = "/view/";
+    if (!window.location.pathname.startsWith(prefix)) return;
+    const rawRel = window.location.pathname.slice(prefix.length);
+    const relPath = rawRel
+      .split("/")
+      .map((seg) => {
+        try {
+          return decodeURIComponent(seg);
+        } catch {
+          return seg;
+        }
+      })
+      .join("/");
+
+    state.htmlPath = relPath;
+    updateContextBar();
+    restoreSession();
+
+    const fileUrl = "/files/" + encodePathSegments(relPath);
+    frame.src = fileUrl;
+    document.title = `${relPath.split("/").pop() || relPath} — HTML Viewer`;
+
+    const pathEl = document.getElementById("viewerPath");
+    if (pathEl) pathEl.textContent = relPath;
+    const rawLink = document.getElementById("viewerRawLink");
+    if (rawLink) rawLink.href = fileUrl;
+    const analyzeBtn = document.getElementById("viewerAnalyzeBtn");
+    if (analyzeBtn) {
+      analyzeBtn.addEventListener("click", () => {
+        setDrawerOpen(true);
+        if (state.history.length === 0) {
+          sendQuestion("请帮我快速看懂这个网页报告：它是什么、核心结论是什么？");
+        }
+      });
+    }
+  }
+
+  window.WorkspaceAssistant = {
+    openForHtml(relPath, autoAnalyze = true) {
+      const changed = state.htmlPath !== relPath;
+      state.htmlPath = relPath;
+      updateContextBar();
+      if (changed) {
+        restoreSession();
+      }
+      setDrawerOpen(true);
+      if (autoAnalyze && state.history.length === 0) {
+        sendQuestion("请帮我快速看懂这个网页报告：它是什么、核心结论是什么？");
+      }
+    },
+    open() {
+      setDrawerOpen(true);
+    },
+    close() {
+      setDrawerOpen(false);
+    },
+  };
+
+  document.addEventListener("DOMContentLoaded", () => {
+    mountWidget();
+    initViewerShellIfPresent();
+    if (!state.htmlPath) {
+      restoreSession();
+    }
+  });
+})();

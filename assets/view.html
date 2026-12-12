@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Report Viewer — Workspace HTML Viewer</title>
+  <link rel="stylesheet" href="/assets/assistant.css"/>
+  <script src="/assets/assistant.js" defer></script>
+</head>
+<body class="viewer-shell-body">
+  <header class="viewer-bar">
+    <a class="viewer-back" href="/">← 目录</a>
+    <code id="viewerPath" class="viewer-path">Loading...</code>
+    <div class="viewer-bar-actions">
+      <button id="viewerAnalyzeBtn" type="button" class="viewer-btn viewer-btn-primary">AI 速读</button>
+      <a id="viewerRawLink" class="viewer-btn" href="#" target="_blank" rel="noopener">原始页 ↗</a>
+    </div>
+  </header>
+  <main class="viewer-stage">
+    <iframe id="reportFrame" class="report-frame" title="HTML Report"></iframe>
+  </main>
+</body>
+</html>

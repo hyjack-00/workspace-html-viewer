@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Workspace HTML Viewer</title>
+  <link rel="stylesheet" href="/assets/app.css"/>
+  <link rel="stylesheet" href="/assets/assistant.css"/>
+  <script src="/assets/app.js" defer></script>
+  <script src="/assets/assistant.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-row">
+      <h1>Workspace HTML Viewer</h1>
+      <div class="header-actions">
+        <span id="scanBadge" class="badge muted">Loading...</span>
+        <button id="rescanBtn" type="button" class="btn btn-secondary" title="Fast incremental rescan (~100ms)">Rescan</button>
+        <button id="fullRescanBtn" type="button" class="btn btn-ghost" title="Full deep rescan (rebuilds cold subtree cache)">Full Rescan</button>
+      </div>
+    </div>
+    <div id="metaLine" class="sub">Connecting...</div>
+  </header>
+
+  <section class="controls-bar">
+    <div class="search-wrap">
+      <input id="searchInput" type="search" autocomplete="off" spellcheck="false"
+             placeholder="Search HTML files... (space-separated tokens, press / to focus)"/>
+      <span id="searchStats" class="search-stats"></span>
+    </div>
+    <div class="control-group">
+      <label class="ctrl-label" for="depthSelect">Tree Depth</label>
+      <select id="depthSelect">
+        <option value="0">Flat</option>
+        <option value="1">1 Level</option>
+        <option value="2" selected>2 Levels</option>
+        <option value="3">3 Levels</option>
+      </select>
+      <label class="ctrl-label" for="sortSelect">Sort</label>
+      <select id="sortSelect">
+        <option value="path_asc">Path A-Z</option>
+        <option value="mtime_desc">Newest</option>
+        <option value="size_desc">Largest</option>
+      </select>
+      <button id="expandAllBtn" type="button" class="btn btn-ghost">Expand All</button>
+      <button id="collapseAllBtn" type="button" class="btn btn-ghost">Collapse All</button>
+    </div>
+  </section>
+
+  <section class="manual-bar">
+    <form id="manualForm" class="manual-form">
+      <input id="manualPath" type="text"
+             placeholder="Open manual path, e.g. precision_testing/docs/report.html"/>
+      <button type="submit" class="btn btn-primary">Open</button>
+    </form>
+  </section>
+
+  <section id="recentStrip" class="recent-strip" hidden></section>
+
+  <main id="treeContainer" class="tree-container" aria-live="polite">
+    <div class="empty-state">Loading workspace index...</div>
+  </main>
+
+  <section class="panel ignore-panel">
+    <details id="ignoreDetails">
+      <summary class="panel-summary">
+        <span>Ignore Rules (<code>.viewerignore</code>)</span>
+        <span id="ignoreStatus" class="sub"></span>
+      </summary>
+      <div class="ignore-body">
+        <div class="sub">
+          Supports comments (<code>#</code>), blank lines, globs (<code>*.tmp.html</code>),
+          and directory rules ending in <code>/</code>. Saved atomically and applied immediately.
+        </div>
+        <form id="ignoreForm">
+          <textarea id="ignoreTextarea" name="ignore" spellcheck="false"></textarea>
+          <div class="ignore-actions">
+            <button id="saveIgnoreBtn" type="submit" class="btn btn-primary">Save &amp; Apply</button>
+            <span id="ignoreToast" class="toast"></span>
+          </div>
+        </form>
+      </div>
+    </details>
+  </section>
+</body>
+</html>
