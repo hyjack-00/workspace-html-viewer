@@ -1648,12 +1648,9 @@ pub fn extract_html_text_for_query(
         digest.push('\n');
     }
 
-    // 2. Check for embedded JSON/SPA data (<script type="application/json">)
-    let embedded_json = if head_str.to_ascii_lowercase().contains("application/json") {
-        extract_embedded_json_preview(&head_str, 6_000)
-    } else {
-        None
-    };
+    // 2. Check for embedded JSON / chart / SPA data across head AND tail (many SPAs & Plotly/ECharts put scripts at body end)
+    let embedded_json = extract_embedded_json_preview(&head_str, 6_000)
+        .or_else(|| tail_str.as_deref().and_then(|ts| extract_embedded_json_preview(ts, 6_000)));
 
     // 3. Clean stripped head body text (skips hidden DOM elements & caps huge tables to 12+3 rows)
     let head_full_text = strip_html_to_text(&head_str, max_chars + 4000);
@@ -2054,21 +2051,23 @@ fn extract_html_headings(html: &str, max_headings: usize) -> Vec<String> {
 
 fn extract_embedded_json_preview(html: &str, max_chars: usize) -> Option<String> {
     let lower = html.to_ascii_lowercase();
-    // 1. Prefer <script ... type="application/json">... (handles >2MB truncated blobs even without closing </script>)
-    if let Some(pos) = lower.find("application/json") {
-        if let Some(gt) = lower[pos..].find('>') {
-            let start = pos + gt + 1;
-            let end = lower[start..]
-                .find("</script")
-                .map(|rel| start + rel)
-                .unwrap_or(html.len());
-            let snippet: String = html[start..end].trim().chars().take(max_chars).collect();
-            if snippet.len() > 20 {
-                return Some(snippet);
+    // 1. Prefer structured JSON script tags (<script type="application/json">, ld+json, __NEXT_DATA__)
+    for tag_marker in ["application/json", "application/ld+json", "__next_data__"] {
+        if let Some(pos) = lower.find(tag_marker) {
+            if let Some(gt) = lower[pos..].find('>') {
+                let start = pos + gt + 1;
+                let end = lower[start..]
+                    .find("</script")
+                    .map(|rel| start + rel)
+                    .unwrap_or(html.len());
+                let snippet: String = html[start..end].trim().chars().take(max_chars).collect();
+                if snippet.len() > 20 {
+                    return Some(snippet);
+                }
             }
         }
     }
-    // 2. Fallback: look for embedded JS data assignments like `= {"` or `= [{` inside <script>
+    // 2. Universal chart & SPA data assignments (Plotly, ECharts, Vega-Lite, generic JSON blobs)
     let mut search_from = 0;
     while let Some(spos) = lower[search_from..].find("<script") {
         let abs_s = search_from + spos;
@@ -2081,7 +2080,17 @@ fn extract_embedded_json_preview(html: &str, max_chars: usize) -> Option<String>
             .map(|rel| body_start + rel)
             .unwrap_or(html.len());
         let script_body = &html[body_start..end];
-        for marker in ["= {\"", "= [{", "const DATA =", "window.__"] {
+        for marker in [
+            "Plotly.newPlot(",
+            "setOption(",
+            "vegaEmbed(",
+            "option = {",
+            "const DATA =",
+            "const data =",
+            "window.__",
+            "= {\"",
+            "= [{",
+        ] {
             if let Some(mpos) = script_body.find(marker) {
                 let snippet: String = script_body[mpos..]
                     .chars()
@@ -2172,7 +2181,7 @@ fn is_hidden_container_tag(tag_name: &str, full_open_tag: &str) -> bool {
             after.split_whitespace().next().unwrap_or("")
         };
         let compact: String = style_val.chars().filter(|c| !c.is_whitespace()).collect();
-        if compact.contains("display:none") {
+        if compact.contains("display:none") || compact.contains("visibility:hidden") {
             return true;
         }
     }
@@ -2188,10 +2197,15 @@ fn is_hidden_container_tag(tag_name: &str, full_open_tag: &str) -> bool {
         };
         if class_val
             .split_whitespace()
-            .any(|c| matches!(c, "hidden" | "d-none" | "is-hidden"))
+            .any(|c| matches!(c, "hidden" | "d-none" | "is-hidden" | "u-hidden" | "sr-only"))
         {
             return true;
         }
+    }
+
+    // 2b. aria-hidden="true"
+    if lower.contains("aria-hidden=\"true\"") || lower.contains("aria-hidden='true'") {
+        return true;
     }
 
     // 3. Standalone `hidden` boolean attribute outside quoted values (never matches title="the hidden gem")
@@ -2244,6 +2258,9 @@ fn strip_html_inner(html: &str, max_chars: usize, cap_tables: bool) -> String {
     let mut skip_until: Option<&'static [u8]> = None;
     let mut hidden_block: Option<(String, usize)> = None;
     let mut tables: Vec<TableCapState> = Vec::new();
+    let mut svg_depth: usize = 0;
+    let mut in_svg_text: bool = false;
+    let mut svg_chars_emitted: usize = 0;
     let mut last_was_space = true;
 
     while i < len && out.len() < max_chars * 4 {
@@ -2284,9 +2301,14 @@ fn strip_html_inner(html: &str, max_chars: usize, cap_tables: bool) -> String {
                 i += 6;
                 continue;
             }
-            if i + 4 <= len && bytes[i..i + 4].eq_ignore_ascii_case(b"<svg") {
-                skip_until = Some(b"</svg");
-                i += 4;
+            if i + 9 <= len && bytes[i..i + 9].eq_ignore_ascii_case(b"<template") {
+                skip_until = Some(b"</template");
+                i += 9;
+                continue;
+            }
+            if i + 9 <= len && bytes[i..i + 9].eq_ignore_ascii_case(b"<noscript") {
+                skip_until = Some(b"</noscript");
+                i += 9;
                 continue;
             }
 
@@ -2306,6 +2328,31 @@ fn strip_html_inner(html: &str, max_chars: usize, cap_tables: bool) -> String {
                 .take_while(|c| c.is_ascii_alphanumeric())
                 .collect::<String>()
                 .to_ascii_lowercase();
+
+            // Bounded SVG text mode: drop path/geometry noise, keep <title>/<desc>/<text> (flamegraphs, Mermaid, SVG plots).
+            if tag_name == "svg" {
+                if !is_closing && !full_tag.ends_with("/>") {
+                    svg_depth += 1;
+                } else if is_closing {
+                    svg_depth = svg_depth.saturating_sub(1);
+                    if svg_depth == 0 {
+                        in_svg_text = false;
+                    }
+                }
+                i = tag_end;
+                continue;
+            }
+            if svg_depth > 0 {
+                if matches!(tag_name.as_str(), "text" | "tspan" | "title" | "desc") {
+                    in_svg_text = !is_closing;
+                    if !is_closing && !out.ends_with('\n') && svg_chars_emitted < 1500 {
+                        out.push('\n');
+                        last_was_space = true;
+                    }
+                }
+                i = tag_end;
+                continue;
+            }
 
             // Handle hidden container depth tracking.
             if let Some((ref htag, ref mut depth)) = hidden_block {
@@ -2428,8 +2475,14 @@ fn strip_html_inner(html: &str, max_chars: usize, cap_tables: bool) -> String {
         let ch = html[i..].chars().next().unwrap_or(' ');
         i += ch.len_utf8();
 
-        if hidden_block.is_some() || tables.iter().any(|t| t.skipping_row) {
+        if hidden_block.is_some()
+            || tables.iter().any(|t| t.skipping_row)
+            || (svg_depth > 0 && (!in_svg_text || svg_chars_emitted >= 1500))
+        {
             continue;
+        }
+        if svg_depth > 0 && in_svg_text {
+            svg_chars_emitted += 1;
         }
 
         if ch.is_whitespace() {
@@ -2607,9 +2660,36 @@ mod tests {
 
     #[test]
     fn query_token_extraction_handles_ascii_and_chinese() {
-        let tokens = extract_query_tokens("请问这份报告里的 aclnnGroupNorm 显存峰值是多少？");
-        assert!(tokens.iter().any(|t| t == "aclnngroupnorm"));
+        let tokens = extract_query_tokens("请问这份报告里的 p99_latency 显存峰值是多少？");
+        assert!(tokens.iter().any(|t| t == "p99_latency"));
         assert!(tokens.iter().any(|t| t.contains("显存峰值")));
+    }
+
+    #[test]
+    fn strip_html_preserves_svg_text_and_skips_template_noscript() {
+        let html = "<html><body>\
+            <noscript>Enable JavaScript</noscript>\
+            <template><div>Inert Template Item</div></template>\
+            <svg><path d=\"M0 0 L10 10\"/><title>Flamegraph CPU</title><text>decode_step (42%)</text></svg>\
+            <p>Main Result</p>\
+        </body></html>";
+        let text = strip_html_to_text(html, 1000);
+        assert!(text.contains("Flamegraph CPU"));
+        assert!(text.contains("decode_step (42%)"));
+        assert!(text.contains("Main Result"));
+        assert!(!text.contains("Enable JavaScript"));
+        assert!(!text.contains("Inert Template Item"));
+        assert!(!text.contains("M0 0"));
+    }
+
+    #[test]
+    fn embedded_json_extracts_plotly_and_echarts_specs() {
+        let html = "<html><body><div id=\"chart\"></div>\
+            <script>Plotly.newPlot('chart', [{x:[1,2,4], y:[120,240,480], name:'throughput'}]);</script>\
+            </body></html>";
+        let snip = extract_embedded_json_preview(html, 500).expect("should find Plotly spec");
+        assert!(snip.contains("Plotly.newPlot"));
+        assert!(snip.contains("throughput"));
     }
 
     #[test]
