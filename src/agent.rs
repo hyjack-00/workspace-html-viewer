@@ -504,11 +504,12 @@ impl AgentManager {
         .map_err(|_| "当前 AI 排队较忙，请稍后再试".to_string())?
         .map_err(|_| "AI 服务内部信号量异常".to_string())?;
 
-        // Extract structured HTML digest (outline + head + embedded JSON + tail) if a target file is specified.
+        // Extract rich lossless/multi-zone HTML digest (up to 28,000 chars: full text for <26k reports,
+        // or outline + head + embedded JSON + middle + tail for multi-MB reports) to maximize accuracy within <15s.
         let html_excerpt = if let Some(ref rel) = html_path {
             let root = self.root.clone();
             let rel_clone = rel.clone();
-            tokio::task::spawn_blocking(move || extract_html_text(&root, &rel_clone, 8_200))
+            tokio::task::spawn_blocking(move || extract_html_text(&root, &rel_clone, 28_000))
                 .await
                 .map_err(|e| format!("读取 HTML 失败: {e}"))?
                 .ok_or_else(|| format!("无法读取文件: {rel}"))?
@@ -1560,16 +1561,35 @@ pub fn extract_html_text(root: &Path, rel_path: &str, max_chars: usize) -> Optio
     let mut f = fs::File::open(full).ok()?;
     let file_len = f.metadata().ok().map(|m| m.len()).unwrap_or(0);
 
-    // For large HTML reports (>1.2MB), sample head 1MB + tail 256KB so we capture both KPIs/intro
-    // and final conclusions in <15ms without loading a 40MB file into memory.
-    let head_cap: usize = 1024 * 1024;
-    let tail_cap: usize = 256 * 1024;
+    // Sample head (up to 2MB), middle (256KB at 50% for >2.5MB files), and tail (512KB for >2MB files)
+    // so we preserve maximum information even on 40MB HTML reports in <20ms.
+    let head_cap: usize = 2 * 1024 * 1024;
+    let mid_cap: usize = 256 * 1024;
+    let tail_cap: usize = 512 * 1024;
+
     let mut head_buf = vec![0u8; (file_len as usize).min(head_cap)];
     let n_head = f.read(&mut head_buf).ok()?;
     head_buf.truncate(n_head);
     let head_str = String::from_utf8_lossy(&head_buf);
 
-    let tail_str = if file_len > (head_cap + tail_cap) as u64 {
+    let mid_str = if file_len > (head_cap + tail_cap) as u64 {
+        let mid_offset = file_len / 2;
+        let mut mbuf = vec![0u8; mid_cap];
+        if f.seek(SeekFrom::Start(mid_offset)).is_ok() {
+            if let Ok(nm) = f.read(&mut mbuf) {
+                mbuf.truncate(nm);
+                Some(String::from_utf8_lossy(&mbuf).into_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let tail_str = if file_len > (head_cap + 64 * 1024) as u64 {
         let mut tbuf = vec![0u8; tail_cap];
         if f.seek(SeekFrom::End(-(tail_cap as i64))).is_ok() {
             if let Ok(nt) = f.read(&mut tbuf) {
@@ -1585,13 +1605,27 @@ pub fn extract_html_text(root: &Path, rel_path: &str, max_chars: usize) -> Optio
         None
     };
 
-    let mut digest = String::with_capacity(max_chars);
+    let mut digest = String::with_capacity(max_chars.min(32_768));
     if file_len > 64 * 1024 {
         digest.push_str(&format!("[报告体积] {} KB\n", file_len / 1024));
     }
 
-    // 1. Document outline (H1-H3 headings across sampled HTML)
-    let headings = extract_html_headings(&head_str, 32);
+    // 1. Full document outline (H1-H4 across head + middle + tail)
+    let mut headings = extract_html_headings(&head_str, 50);
+    if let Some(ref ms) = mid_str {
+        for h in extract_html_headings(ms, 15) {
+            if !headings.contains(&h) && headings.len() < 70 {
+                headings.push(h);
+            }
+        }
+    }
+    if let Some(ref ts) = tail_str {
+        for h in extract_html_headings(ts, 15) {
+            if !headings.contains(&h) && headings.len() < 80 {
+                headings.push(h);
+            }
+        }
+    }
     if !headings.is_empty() {
         digest.push_str("[全文目录结构]\n");
         for h in &headings {
@@ -1602,27 +1636,72 @@ pub fn extract_html_text(root: &Path, rel_path: &str, max_chars: usize) -> Optio
         digest.push('\n');
     }
 
-    // 2. Clean stripped head body text
-    let head_budget = (max_chars * 60 / 100).max(2000);
-    let head_text = strip_html_to_text(&head_str, head_budget + 1500);
-    let head_chars: Vec<char> = head_text.chars().collect();
-    digest.push_str("[正文核心内容]\n");
+    // 2. Check for embedded JSON/SPA data first (e.g. <script type="application/json"> in TraceFold)
+    let embedded_json = if head_str.to_ascii_lowercase().contains("application/json") {
+        extract_embedded_json_preview(&head_str, 6_000)
+    } else {
+        None
+    };
+
+    // 3. Clean stripped head body text (lossless when entire report fits within max_chars!)
+    let head_full_text = strip_html_to_text(&head_str, max_chars + 4000);
+    let head_chars: Vec<char> = head_full_text.chars().collect();
+    let json_reserve = if embedded_json.is_some() { 6_200 } else { 0 };
+
+    if tail_str.is_none() && head_chars.len() + digest.chars().count() + json_reserve <= max_chars {
+        // Lossless path: include 100% of stripped text!
+        digest.push_str("[完整正文内容]\n");
+        digest.push_str(&head_full_text);
+        digest.push('\n');
+        if let Some(ref js) = embedded_json {
+            digest.push_str("\n[页面内嵌 JSON 数据摘录（此页面由前端 JS 渲染该数据）]\n");
+            digest.push_str(js);
+            digest.push('\n');
+        } else if head_chars.len() < 1500 {
+            if let Some(js) = extract_embedded_json_preview(&head_str, 6_000) {
+                digest.push_str("\n[页面内嵌数据摘录]\n");
+                digest.push_str(&js);
+                digest.push('\n');
+            }
+        }
+        return Some(digest.chars().take(max_chars).collect());
+    }
+
+    // Multi-zone compression path for very long reports (>max_chars)
+    let head_budget = (max_chars * 52 / 100).max(6000);
+    digest.push_str("[正文开头与核心内容]\n");
     let take_head = head_chars.len().min(head_budget);
     digest.extend(&head_chars[..take_head]);
     digest.push('\n');
 
-    // 3. Embedded JSON/SPA data snippet (handles JS-rendered single-file reports like TraceFold)
-    if take_head < 1800 || head_str.contains("application/json") {
-        if let Some(json_snip) = extract_embedded_json_preview(&head_str, 1800) {
+    if let Some(ref js) = embedded_json {
+        digest.push_str("\n[页面内嵌 JSON 数据摘录]\n");
+        digest.push_str(js);
+        digest.push('\n');
+    } else if take_head < 1800 {
+        if let Some(js) = extract_embedded_json_preview(&head_str, 5_000) {
             digest.push_str("\n[页面内嵌数据摘录]\n");
-            digest.push_str(&json_snip);
+            digest.push_str(&js);
             digest.push('\n');
         }
     }
 
-    // 4. Tail / Conclusion snippet for long reports
-    let tail_budget = max_chars.saturating_sub(digest.chars().count()).min(1500);
-    if tail_budget > 300 {
+    // Middle sample for multi-MB reports
+    if let Some(ref ms) = mid_str {
+        let mid_budget = max_chars.saturating_sub(digest.chars().count()).min(4_000);
+        if mid_budget > 400 {
+            let mid_text = strip_html_to_text(ms, mid_budget);
+            if mid_text.chars().count() > 100 {
+                digest.push_str("\n[报告中段内容抽样]\n");
+                digest.push_str(&mid_text);
+                digest.push('\n');
+            }
+        }
+    }
+
+    // Tail / Conclusion snippet
+    let tail_budget = max_chars.saturating_sub(digest.chars().count()).min(5_500);
+    if tail_budget > 400 {
         if let Some(ref ts) = tail_str {
             let tail_text = strip_html_to_text(ts, tail_budget * 2);
             let tchars: Vec<char> = tail_text.chars().collect();
@@ -1633,7 +1712,7 @@ pub fn extract_html_text(root: &Path, rel_path: &str, max_chars: usize) -> Optio
             }
         } else if head_chars.len() > head_budget + 200 {
             let start = head_chars.len().saturating_sub(tail_budget);
-            digest.push_str("\n[报告后段内容片段]\n");
+            digest.push_str("\n[报告后段与总结片段]\n");
             digest.extend(&head_chars[start..]);
         }
     }
@@ -1649,7 +1728,7 @@ fn extract_html_headings(html: &str, max_headings: usize) -> Vec<String> {
     while i + 4 < bytes.len() && out.len() < max_headings {
         if bytes[i] == b'<'
             && bytes[i + 1] == b'h'
-            && matches!(bytes[i + 2], b'1' | b'2' | b'3')
+            && matches!(bytes[i + 2], b'1' | b'2' | b'3' | b'4')
             && matches!(bytes[i + 3], b'>' | b' ' | b'\t' | b'\n' | b'\r')
         {
             let lvl = bytes[i + 2] as char;
@@ -1677,19 +1756,17 @@ fn extract_html_headings(html: &str, max_headings: usize) -> Vec<String> {
 
 fn extract_embedded_json_preview(html: &str, max_chars: usize) -> Option<String> {
     let lower = html.to_ascii_lowercase();
-    // 1. Prefer <script type="application/json">...</script>
+    // 1. Prefer <script ... type="application/json">... (handles >2MB truncated blobs even without closing </script>)
     if let Some(pos) = lower.find("application/json") {
         if let Some(gt) = lower[pos..].find('>') {
             let start = pos + gt + 1;
-            if let Some(end) = lower[start..].find("</script") {
-                let snippet: String = html[start..start + end]
-                    .trim()
-                    .chars()
-                    .take(max_chars)
-                    .collect();
-                if snippet.len() > 20 {
-                    return Some(snippet);
-                }
+            let end = lower[start..]
+                .find("</script")
+                .map(|rel| start + rel)
+                .unwrap_or(html.len());
+            let snippet: String = html[start..end].trim().chars().take(max_chars).collect();
+            if snippet.len() > 20 {
+                return Some(snippet);
             }
         }
     }
@@ -1701,10 +1778,11 @@ fn extract_embedded_json_preview(html: &str, max_chars: usize) -> Option<String>
             break;
         };
         let body_start = abs_s + gt + 1;
-        let Some(end_rel) = lower[body_start..].find("</script") else {
-            break;
-        };
-        let script_body = &html[body_start..body_start + end_rel];
+        let end = lower[body_start..]
+            .find("</script")
+            .map(|rel| body_start + rel)
+            .unwrap_or(html.len());
+        let script_body = &html[body_start..end];
         for marker in ["= {\"", "= [{", "const DATA =", "window.__"] {
             if let Some(mpos) = script_body.find(marker) {
                 let snippet: String = script_body[mpos..]
@@ -1716,7 +1794,10 @@ fn extract_embedded_json_preview(html: &str, max_chars: usize) -> Option<String>
                 }
             }
         }
-        search_from = body_start + end_rel + 8;
+        if end >= html.len() {
+            break;
+        }
+        search_from = end + 8;
     }
     None
 }
