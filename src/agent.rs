@@ -1,6 +1,6 @@
 use crate::dir_summary::DirSummaryManager;
 use crate::http::{is_sensitive_segment, safe_resolve};
-use crate::llm::{ChatMessage, DeepSeekClient};
+use crate::llm::{AssistantBackend, ChatMessage, DeepSeekClient};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -67,23 +67,6 @@ const MAX_JOBS_KEPT: usize = 80;
 const MAX_SESSIONS_KEPT: usize = 100;
 const MAX_STAGE2_ROUNDS: usize = 5;
 const STAGE2_TIMEOUT_SECS: u64 = 75;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stage2Backend {
-    Auto,
-    Dsh,
-    Builtin,
-}
-
-impl Stage2Backend {
-    pub fn from_str_lossy(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "dsh" => Self::Dsh,
-            "builtin" => Self::Builtin,
-            _ => Self::Auto,
-        }
-    }
-}
 
 pub fn resolve_dsh_bin(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
@@ -208,7 +191,7 @@ pub struct AgentManager {
     llm: DeepSeekClient,
     summaries: Arc<DirSummaryManager>,
     dsh_bin: Option<PathBuf>,
-    stage2_backend: Stage2Backend,
+    backend: AssistantBackend,
     jobs: RwLock<HashMap<String, AgentJob>>,
     dsh_sessions: RwLock<HashMap<String, String>>,
     conversations: RwLock<HashMap<String, PageConversation>>,
@@ -224,7 +207,7 @@ impl AgentManager {
         llm: DeepSeekClient,
         summaries: Arc<DirSummaryManager>,
         dsh_bin: Option<PathBuf>,
-        stage2_backend: Stage2Backend,
+        backend: AssistantBackend,
     ) -> Arc<Self> {
         let _ = fs::create_dir_all(&state_dir);
         let dsh_patch_path = state_dir.join("dsh-readonly.patch.yml");
@@ -235,7 +218,7 @@ impl AgentManager {
             llm,
             summaries,
             dsh_bin,
-            stage2_backend,
+            backend,
             jobs: RwLock::new(HashMap::new()),
             dsh_sessions: RwLock::new(HashMap::new()),
             conversations: RwLock::new(HashMap::new()),
@@ -370,24 +353,12 @@ impl AgentManager {
             .unwrap_or_else(|| "none".to_string())
     }
 
+    pub fn backend(&self) -> AssistantBackend {
+        self.backend
+    }
+
     fn effective_stage2_backend(&self) -> &'static str {
-        match self.stage2_backend {
-            Stage2Backend::Dsh => {
-                if self.dsh_bin.is_some() {
-                    "dsh"
-                } else {
-                    "builtin"
-                }
-            }
-            Stage2Backend::Builtin => "builtin",
-            Stage2Backend::Auto => {
-                if self.dsh_bin.is_some() {
-                    "dsh"
-                } else {
-                    "builtin"
-                }
-            }
-        }
+        self.backend.as_str()
     }
 
     pub fn is_configured(&self) -> bool {
@@ -408,9 +379,16 @@ impl AgentManager {
 
     pub async fn analyze(self: &Arc<Self>, req: AnalyzeRequest) -> Result<AnalyzeResponse, String> {
         if !self.llm.is_configured() {
-            return Err(
-                "AI 助手未配置 DEEPSEEK_API_KEY（请设置环境变量或 ~/.dsh/.env）".to_string(),
-            );
+            return Err(match self.backend {
+                AssistantBackend::Dsh => {
+                    "dsh 模式未找到宿主机 dsh 命令（请确认 dsh 在 PATH 中或传入 --dsh-bin）"
+                        .to_string()
+                }
+                AssistantBackend::Builtin => {
+                    "builtin 模式未配置 DEEPSEEK_API_KEY（请运行 --init-auth 授权导入，设置环境变量，或改用 --assistant-backend dsh）"
+                        .to_string()
+                }
+            });
         }
 
         let html_path = req
@@ -632,11 +610,8 @@ impl AgentManager {
             return;
         };
         let t0 = Instant::now();
-        let use_dsh = matches!(self.stage2_backend, Stage2Backend::Dsh | Stage2Backend::Auto)
-            && self.dsh_bin.is_some();
-
-        let outcome = if use_dsh {
-            let dsh_res = tokio::time::timeout(
+        let outcome = if self.backend == AssistantBackend::Dsh {
+            tokio::time::timeout(
                 Duration::from_secs(STAGE2_TIMEOUT_SECS),
                 self.execute_stage2_dsh(
                     &conversation_id,
@@ -646,28 +621,9 @@ impl AgentManager {
                     &dir_context,
                 ),
             )
-            .await;
-
-            match dsh_res {
-                Ok(Ok(tuple)) => Ok(Ok(("dsh", tuple))),
-                Ok(Err(e)) if self.stage2_backend == Stage2Backend::Auto => {
-                    warn!("dsh stage2 failed ({e}), falling back to builtin read-only agent");
-                    tokio::time::timeout(
-                        Duration::from_secs(STAGE2_TIMEOUT_SECS),
-                        self.execute_stage2_loop(
-                            html_path.as_deref(),
-                            &question,
-                            &stage1_answer,
-                            &dir_context,
-                        ),
-                    )
-                    .await
-                    .map(|r| r.map(|t| ("builtin", t)))
-                    .map_err(|_| ())
-                }
-                Ok(Err(e)) => Ok(Err(e)),
-                Err(_) => Err(()),
-            }
+            .await
+            .map(|r| r.map(|t| ("dsh", t)))
+            .map_err(|_| ())
         } else {
             tokio::time::timeout(
                 Duration::from_secs(STAGE2_TIMEOUT_SECS),
@@ -1642,7 +1598,7 @@ mod tests {
             llm,
             summaries,
             None,
-            Stage2Backend::Builtin,
+            AssistantBackend::Builtin,
         );
 
         mgr.insert_job(

@@ -7,21 +7,23 @@ A high-performance, single-binary Rust read-only HTTP service for browsing HTML 
 - **Visual Collapsible Tree**: 2-level collapsible tree by default (Flat / 1 / 2 / 3) with vertical/horizontal branch rails, backend-persisted default-collapsed directories, full search (matching files inside collapsed folders while preserving collapse state), and atomic `.viewerignore` editing.
 - **Async Cached L1/L2 Directory Summaries**: Background agent summarizes every L1/L2 directory in 1–2 plain sentences (zero-background friendly, distinguishing sibling projects), caches them in `<state_dir>/dir_summaries.json`, injects them into Stage 1 AI context, and shows them on hover dwell (`550 ms`).
 - **Two-Stage Embedded AI Assistant (Right-Side Floating Chatbox)**:
-  - **Stage 1 (Instant ~2–3s)**: Direct `deepseek-flash` (`reasoning_effort: low`) call reading the HTML excerpt + cached directory summaries.
-  - **Stage 2 (Background Read-Only Repo Verification)**:
-    - Defaults to **`--stage2-backend builtin`** (strictly root-jailed Rust read-only tool loop: zero shell, zero writes, zero network, secret denylist).
-    - Optional host DeepSeek Harness mode (**`--stage2-backend dsh`** or `auto`): discovers host `dsh` (`--dsh-bin` / `$DSH_BIN` / `$PATH`) without bundling DSH, runs `dsh --profile headless --patch <readonly.yml> --json --permission-mode read-only --approval-policy never` (disabling bash/web/code-exec/subagent plugins at load time) with real-time NDJSON path-boundary guardrails and persistent `dsh --session-id` binding.
+  - Explicit unified backend selection via **`--assistant-backend <builtin|dsh>`** (applies to Stage 1 fast read, Stage 2 deep check, and L1/L2 directory summaries):
+    - **`--assistant-backend builtin` (default)**: Runs entirely on a lightweight built-in Rust loop (~2s Stage 1 + strictly `--root`-jailed read-only Stage 2 with zero shell/write/network tools). On first run without `DEEPSEEK_API_KEY`, detects `~/.dsh/.credentials.yaml` or `~/.dsh/.env` and prompts for explicit user authorization before importing the key to `<state_dir>/auth.env` (`0600`).
+    - **`--assistant-backend dsh`**: Delegates Stage 1, Stage 2, and directory summaries entirely to the host environment's `dsh` CLI — **zero `DEEPSEEK_API_KEY` needed by this binary**. Stage 1 & summaries run with all tools disabled (`dsh-fast-notools.patch.yml`); Stage 2 runs with read-only `tool-fs`/`tool-fs-search` only (`dsh-readonly.patch.yml` + `--permission-mode read-only --approval-policy never` + real-time NDJSON path-boundary guardrails + persistent `dsh --session-id`).
   - **Continuous Multi-Turn Chat**: Right-side floating drawer (`1/5–1/4` viewport width, collapsible) on both `/` and `/view/*path`, backed by per-page server history (`GET /api/agent/history`) so closing and reopening a report restores prior turns and in-flight/completed Stage 2 results.
 
 ## Environment Requirements (Portable Deployment)
 
 All web assets are embedded inside the single Rust binary (`workspace-html-viewer`). When deploying to another Linux machine:
 
-1. **Required for AI features**:
-   - `curl` available in `$PATH` (used for Stage 1 / summary HTTPS calls).
-   - `DEEPSEEK_API_KEY` in the environment, or in `$DSH_HOME/.env` / `~/.dsh/.env`. Without an API key, the HTML viewer runs at full speed with AI features gracefully disabled.
-2. **Optional (`--stage2-backend dsh`)**: Host DeepSeek Harness (`dsh`) installed in `$PATH` (or `--dsh-bin /path/to/dsh` / `DSH_BIN=...`).
-3. **Optional LLM overrides**: `DEEPSEEK_BASE_URL` (default `https://api.deepseek.com`), `DEEPSEEK_MODEL` (default `deepseek-flash`).
+1. **Option A — Built-in fast & root-jailed mode (`--assistant-backend builtin`, default)**:
+   - Requires `curl` in `$PATH` and a `DEEPSEEK_API_KEY`.
+   - First-time interactive run automatically detects `~/.dsh/.credentials.yaml` (`refs.DEEPSEEK_API_KEY`) or `~/.dsh/.env` and asks your permission to import it into `<state_dir>/auth.env` (`0600`).
+   - For headless/systemd setup: run `./workspace-html-viewer --init-auth` once, pass `--import-dsh-key`, or set `DEEPSEEK_API_KEY` in the environment.
+2. **Option B — Host DSH mode (`--assistant-backend dsh`)**:
+   - Uses your host environment's already-configured `dsh` CLI (`$DSH_BIN` / `$PATH`) for **all** AI stages (Stage 1, Stage 2, and directory summaries) with **no API key import required**.
+3. **Without AI configured**: The HTML viewer runs at full speed with AI features gracefully disabled.
+4. **Optional LLM overrides (`builtin` mode)**: `DEEPSEEK_BASE_URL` (default `https://api.deepseek.com`), `DEEPSEEK_MODEL` (default `deepseek-flash`).
 
 ## Build, Run & Package
 

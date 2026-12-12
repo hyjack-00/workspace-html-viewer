@@ -51,9 +51,17 @@ struct Args {
     #[arg(long)]
     dsh_bin: Option<PathBuf>,
 
-    /// Stage 2 background repo-scan backend: builtin (default, strict root-jailed) | dsh | auto
+    /// Unified AI assistant backend for Stage 1, Stage 2, and directory summaries: builtin | dsh
     #[arg(long, default_value = "builtin")]
-    stage2_backend: String,
+    assistant_backend: String,
+
+    /// Run interactive first-time API key authorization wizard for `builtin` mode and exit
+    #[arg(long, default_value_t = false)]
+    init_auth: bool,
+
+    /// Explicitly authorize importing DEEPSEEK_API_KEY from ~/.dsh/.credentials.yaml or ~/.dsh/.env (non-interactive)
+    #[arg(long, default_value_t = false)]
+    import_dsh_key: bool,
 }
 
 fn default_state_dir() -> PathBuf {
@@ -129,6 +137,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let state_dir = args.state_dir.unwrap_or_else(default_state_dir);
+
+    if args.init_auth {
+        let key = llm::resolve_or_authorize_api_key(&state_dir, args.import_dsh_key, true);
+        if key.is_some() {
+            println!("Auth ready for `builtin` backend.");
+        } else {
+            println!("No API key configured. You can also run with `--assistant-backend dsh`.");
+        }
+        return Ok(());
+    }
+
     let mgr = index::IndexManager::new(
         args.root,
         state_dir.clone(),
@@ -139,21 +158,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     mgr.spawn_scanner_loop(args.scan_interval);
 
-    let llm_client = llm::DeepSeekClient::from_env();
+    let assistant_backend = llm::AssistantBackend::from_str_lossy(&args.assistant_backend);
+    let dsh_bin = agent::resolve_dsh_bin(args.dsh_bin.as_deref());
+    let llm_client = match assistant_backend {
+        llm::AssistantBackend::Builtin => {
+            llm::DeepSeekClient::for_builtin(&state_dir, args.import_dsh_key, true)
+        }
+        llm::AssistantBackend::Dsh => {
+            llm::DeepSeekClient::for_dsh(mgr.root.clone(), &state_dir, dsh_bin.clone())
+        }
+    };
     let summaries = dir_summary::DirSummaryManager::new(
         mgr.root.clone(),
         state_dir.clone(),
         llm_client.clone(),
     );
-    let dsh_bin = agent::resolve_dsh_bin(args.dsh_bin.as_deref());
-    let stage2_backend = agent::Stage2Backend::from_str_lossy(&args.stage2_backend);
     let agent = agent::AgentManager::new(
         mgr.root.clone(),
         state_dir,
         llm_client.clone(),
         Arc::clone(&summaries),
         dsh_bin,
-        stage2_backend,
+        assistant_backend,
     );
 
     // Kick off async L1/L2 directory summary caching right away and keep it in sync on new dirs.
@@ -182,11 +208,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(
-        "serving http://{}/ root={} scan_interval={}s threads={} ai_enabled={} model={} dsh_bin={}",
+        "serving http://{}/ root={} scan_interval={}s threads={} assistant_backend={} ai_enabled={} model={} dsh_bin={}",
         addr,
         mgr.root.display(),
         args.scan_interval,
         threads,
+        agent.backend().as_str(),
         agent.is_configured(),
         agent.model_name(),
         agent.dsh_bin_display(),

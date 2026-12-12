@@ -824,7 +824,7 @@ mod tests {
             llm,
             Arc::clone(&summaries),
             None,
-            crate::agent::Stage2Backend::Builtin,
+            crate::llm::AssistantBackend::Builtin,
         );
         let app = build_router(AppState {
             index: Arc::clone(&mgr),
