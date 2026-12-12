@@ -770,7 +770,7 @@
   async function persistConfig(patch) {
     const resp = await fetch("/api/config", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-WHV-Request": "1" },
       body: JSON.stringify(patch),
     });
     if (!resp.ok) return;
@@ -797,7 +797,7 @@
     const rule = dirPath + "/";
     const resp = await fetch("/api/ignore", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-WHV-Request": "1" },
       body: JSON.stringify({ ignore: "", append_rule: rule }),
     });
     if (resp.ok) {
@@ -939,7 +939,7 @@
     elIgnoreToast.textContent = "Saving...";
     const resp = await fetch("/api/ignore", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-WHV-Request": "1" },
       body: JSON.stringify({ ignore: elIgnoreText.value }),
     });
     if (resp.ok) {
@@ -953,14 +953,14 @@
   });
 
   elRescanBtn.addEventListener("click", async () => {
-    await fetch("/api/rescan", { method: "POST" });
+    await fetch("/api/rescan", { method: "POST", headers: { "X-WHV-Request": "1" } });
     state.etag = null;
     schedulePollWhileScanning();
     await fetchIndex(true);
   });
 
   document.getElementById("fullRescanBtn").addEventListener("click", async () => {
-    await fetch("/api/rescan?full=1", { method: "POST" });
+    await fetch("/api/rescan?full=1", { method: "POST", headers: { "X-WHV-Request": "1" } });
     state.etag = null;
     schedulePollWhileScanning();
     await fetchIndex(true);

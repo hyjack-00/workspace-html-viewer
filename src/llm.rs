@@ -66,7 +66,11 @@ impl DeepSeekClient {
         let api_key = resolve_api_key();
         let base_url = std::env::var("DEEPSEEK_BASE_URL")
             .ok()
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| {
+                let t = s.trim();
+                (t.starts_with("https://") || t.starts_with("http://"))
+                    && !t.chars().any(|c| c.is_whitespace() || c.is_control())
+            })
             .unwrap_or_else(|| "https://api.deepseek.com".to_string())
             .trim_end_matches('/')
             .to_string();
@@ -155,14 +159,21 @@ impl DeepSeekClient {
         // Pass Authorization header via a 0600 temporary config file so the key never appears in ps/argv.
         let mut cfg_file =
             tempfile::NamedTempFile::new().map_err(|e| format!("创建临时配置失败: {e}"))?;
-        let escaped_key = api_key.replace('\\', "\\\\").replace('"', "\\\"");
+        let clean_key: String = api_key
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n' && !c.is_control())
+            .collect();
+        let escaped_key = clean_key.replace('\\', "\\\\").replace('"', "\\\"");
         writeln!(cfg_file, "header = \"Authorization: Bearer {escaped_key}\"")
             .and_then(|_| cfg_file.flush())
             .map_err(|e| format!("写入临时配置失败: {e}"))?;
 
         let url = format!("{}/chat/completions", self.base_url);
-        let mut child = Command::new("curl")
+        let mut cmd = Command::new("curl");
+        cmd.kill_on_drop(true)
             .arg("-sS")
+            .arg("--proto")
+            .arg("=http,https")
             .arg("--connect-timeout")
             .arg("10")
             .arg("--max-time")
@@ -177,10 +188,12 @@ impl DeepSeekClient {
             .arg("@-")
             .arg("-w")
             .arg("\n%{http_code}")
+            .arg("--")
             .arg(&url)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动 curl 请求失败: {e}"))?;
 

@@ -51,8 +51,8 @@ struct Args {
     #[arg(long)]
     dsh_bin: Option<PathBuf>,
 
-    /// Stage 2 background repo-scan backend: auto | dsh | builtin
-    #[arg(long, default_value = "auto")]
+    /// Stage 2 background repo-scan backend: builtin (default, strict root-jailed) | dsh | auto
+    #[arg(long, default_value = "builtin")]
     stage2_backend: String,
 }
 
@@ -142,13 +142,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let llm_client = llm::DeepSeekClient::from_env();
     let summaries = dir_summary::DirSummaryManager::new(
         mgr.root.clone(),
-        state_dir,
+        state_dir.clone(),
         llm_client.clone(),
     );
     let dsh_bin = agent::resolve_dsh_bin(args.dsh_bin.as_deref());
     let stage2_backend = agent::Stage2Backend::from_str_lossy(&args.stage2_backend);
     let agent = agent::AgentManager::new(
         mgr.root.clone(),
+        state_dir,
         llm_client.clone(),
         Arc::clone(&summaries),
         dsh_bin,

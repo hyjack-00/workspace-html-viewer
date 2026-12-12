@@ -1,5 +1,7 @@
+use crate::http::{is_sensitive_segment, safe_resolve};
 use crate::llm::DeepSeekClient;
 use crate::scanner::HtmlEntry;
+use std::io::Read;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -203,7 +205,7 @@ impl DirSummaryManager {
                             let mut guard = self.entries.write().unwrap();
                             for (dir, _, fp) in chunk {
                                 if let Some(summary) = parsed.get(dir) {
-                                    let clean = summary.trim().to_string();
+                                    let clean: String = summary.trim().chars().take(300).collect();
                                     if !clean.is_empty() {
                                         guard.insert(
                                             dir.clone(),
@@ -378,7 +380,9 @@ fn collect_l1_l2_dirs(
 }
 
 fn build_dir_clue(root: &Path, rel_dir: &str, sample_htmls: Option<&Vec<String>>) -> String {
-    let full_dir = root.join(rel_dir);
+    let Some(full_dir) = safe_resolve(root, rel_dir) else {
+        return String::new();
+    };
     let mut out = String::new();
 
     // Top-level entries in this directory (capped to 18 names).
@@ -387,7 +391,7 @@ fn build_dir_clue(root: &Path, rel_dir: &str, sample_htmls: Option<&Vec<String>>
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with(".viewer") || name == ".git" {
+                if is_sensitive_segment(&name) {
                     return None;
                 }
                 let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
@@ -403,32 +407,42 @@ fn build_dir_clue(root: &Path, rel_dir: &str, sample_htmls: Option<&Vec<String>>
         }
     }
 
-    // Small README snippet if present.
+    // Small bounded README snippet if present (strictly resolved inside root).
     for candidate in ["README.md", "readme.md", "README.txt", "CLAUDE.md"] {
-        let p = full_dir.join(candidate);
-        if let Ok(content) = fs::read_to_string(&p) {
-            let snippet: String = content
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .take(10)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let truncated: String = snippet.chars().take(420).collect();
-            if !truncated.is_empty() {
-                out.push_str(&format!("{candidate} 摘录: {truncated}\n"));
-                break;
+        let rel_candidate = format!("{rel_dir}/{candidate}");
+        let Some(p) = safe_resolve(root, &rel_candidate) else {
+            continue;
+        };
+        if !p.is_file() {
+            continue;
+        }
+        if let Ok(file) = fs::File::open(&p) {
+            let mut buf = Vec::new();
+            if file.take(16 * 1024).read_to_end(&mut buf).is_ok() {
+                let content = String::from_utf8_lossy(&buf);
+                let snippet: String = content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(10)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let truncated: String = snippet.chars().take(420).collect();
+                if !truncated.is_empty() {
+                    out.push_str(&format!("{candidate} 摘录: {truncated}\n"));
+                    break;
+                }
             }
         }
     }
 
-    // Sample HTML paths & titles.
+    // Sample HTML paths & titles (strictly resolved inside root).
     if let Some(htmls) = sample_htmls {
         if !htmls.is_empty() {
             out.push_str("包含的 HTML 示例: ");
             let mut items = Vec::new();
             for rel in htmls.iter().take(4) {
-                let title = extract_html_title(&root.join(rel));
+                let title = safe_resolve(root, rel).and_then(|p| extract_html_title(&p));
                 if let Some(t) = title {
                     items.push(format!("{rel} (标题: {t})"));
                 } else {

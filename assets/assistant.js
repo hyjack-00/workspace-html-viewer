@@ -243,7 +243,7 @@
     try {
       await fetch("/api/agent/reset", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-WHV-Request": "1" },
         body: JSON.stringify({ html_path: state.htmlPath }),
       });
     } catch (_e) {}
@@ -394,7 +394,7 @@
     try {
       const res = await fetch("/api/agent/analyze", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-WHV-Request": "1" },
         body: JSON.stringify({
           conversation_id: state.conversationId,
           html_path: state.htmlPath,

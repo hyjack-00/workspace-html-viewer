@@ -165,6 +165,31 @@ pub fn with_utf8_charset(content_type: &str) -> String {
     }
 }
 
+pub fn is_sensitive_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    lower.starts_with(".viewer")
+        || lower == ".git"
+        || lower == ".ssh"
+        || lower == ".aws"
+        || lower == ".gnupg"
+        || lower == ".dsh"
+        || lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.ends_with(".env")
+        || lower == ".npmrc"
+        || lower == ".pypirc"
+        || lower == ".netrc"
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+        || lower.contains("secret")
+        || lower.contains("credential")
+        || lower.contains("passwd")
+}
+
 pub fn safe_resolve(canonical_root: &Path, raw_rel: &str) -> Option<PathBuf> {
     let trimmed = raw_rel.trim_start_matches('/');
     if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
@@ -176,7 +201,7 @@ pub fn safe_resolve(canonical_root: &Path, raw_rel: &str) -> Option<PathBuf> {
         match comp {
             Component::Normal(seg) => {
                 if let Some(s) = seg.to_str() {
-                    if s.starts_with(".viewer") {
+                    if is_sensitive_segment(s) {
                         return None;
                     }
                 }
@@ -190,12 +215,12 @@ pub fn safe_resolve(canonical_root: &Path, raw_rel: &str) -> Option<PathBuf> {
     if !candidate.starts_with(canonical_root) {
         return None;
     }
-    // Also verify canonicalized relative components so symlinks cannot bypass `.viewer*` blocking.
+    // Also verify canonicalized relative components so symlinks cannot bypass sensitive-file blocking.
     if let Ok(canon_rel) = candidate.strip_prefix(canonical_root) {
         for comp in canon_rel.components() {
             if let Component::Normal(seg) = comp {
                 if let Some(s) = seg.to_str() {
-                    if s.starts_with(".viewer") {
+                    if is_sensitive_segment(s) {
                         return None;
                     }
                 }
@@ -212,6 +237,9 @@ fn check_same_origin(headers: &HeaderMap) -> bool {
         }
     }
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if origin == "null" {
+            return false;
+        }
         let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
             return false;
         };
@@ -220,6 +248,24 @@ fn check_same_origin(headers: &HeaderMap) -> bool {
         if origin != expected_http && origin != expected_https {
             return false;
         }
+    }
+    true
+}
+
+fn check_api_mutation_guard(headers: &HeaderMap) -> bool {
+    if !check_same_origin(headers) {
+        return false;
+    }
+    // If request comes from a browser (has Origin or Sec-Fetch-Site), require non-simple custom header
+    // so neither plain HTML forms nor sandboxed/null-origin iframes can invoke mutating endpoints.
+    let is_browser =
+        headers.contains_key(header::ORIGIN) || headers.contains_key("sec-fetch-site");
+    if is_browser {
+        return headers
+            .get("x-whv-request")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v == "1")
+            .unwrap_or(false);
     }
     true
 }
@@ -246,8 +292,8 @@ async fn security_headers_middleware(
         HeaderValue::from_static("no-referrer"),
     );
     let csp = if is_files_route {
-        // Allow self-contained HTML reports and same-origin framing by /view/* shell.
-        "base-uri 'none'; frame-ancestors 'self'"
+        // Isolate all viewed HTML/SVG reports into an opaque null origin with zero network/API/form access.
+        "sandbox allow-scripts; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
     } else if is_view_route {
         "default-src 'self'; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'"
     } else {
@@ -333,7 +379,7 @@ async fn post_api_summaries_refresh(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_same_origin(&headers) {
+    if !check_api_mutation_guard(&headers) {
         return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
     }
     let files = state.index.current_files();
@@ -350,7 +396,7 @@ async fn post_api_agent_analyze(
     headers: HeaderMap,
     Json(req): Json<AnalyzeRequest>,
 ) -> Response {
-    if !check_same_origin(&headers) {
+    if !check_api_mutation_guard(&headers) {
         return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
     }
     match agent.analyze(req).await {
@@ -388,7 +434,7 @@ async fn post_api_agent_reset(
     headers: HeaderMap,
     Json(req): Json<ResetAgentRequest>,
 ) -> Response {
-    if !check_same_origin(&headers) {
+    if !check_api_mutation_guard(&headers) {
         return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
     }
     agent.reset_page_history(req.html_path.as_deref());
@@ -480,7 +526,7 @@ async fn post_api_config(
     headers: HeaderMap,
     Json(patch): Json<ConfigPatch>,
 ) -> Response {
-    if !check_same_origin(&headers) {
+    if !check_api_mutation_guard(&headers) {
         return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
     }
 
@@ -521,7 +567,7 @@ async fn post_api_ignore(
     headers: HeaderMap,
     Json(payload): Json<IgnorePayload>,
 ) -> Response {
-    if !check_same_origin(&headers) {
+    if !check_api_mutation_guard(&headers) {
         return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
     }
 
@@ -564,7 +610,7 @@ async fn post_ignore_form(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    if !check_same_origin(&headers) {
+    if !check_api_mutation_guard(&headers) {
         return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
     }
 
@@ -597,7 +643,7 @@ async fn post_api_rescan(
     headers: HeaderMap,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    if !check_same_origin(&headers) {
+    if !check_api_mutation_guard(&headers) {
         return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
     }
     let full = params
@@ -756,6 +802,7 @@ mod tests {
         std::fs::write(root.join("style.css"), "body{}").unwrap();
         std::fs::write(root.join("icon.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         std::fs::write(root.join("secret.bin"), b"secret").unwrap();
+        std::fs::write(root.join("data.bin"), b"binary").unwrap();
 
         let mgr = IndexManager::new(
             root.to_path_buf(),
@@ -773,6 +820,7 @@ mod tests {
         );
         let agent = AgentManager::new(
             mgr.root.clone(),
+            state_dir.path().to_path_buf(),
             llm,
             Arc::clone(&summaries),
             None,
@@ -783,6 +831,63 @@ mod tests {
             summaries,
             agent,
         });
+
+        // Verify /files/* enforces opaque sandbox CSP with connect-src 'none' and form-action 'none'
+        let file_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/files/report.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(file_resp.status(), StatusCode::OK);
+        let file_csp = file_resp
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(file_csp.contains("sandbox allow-scripts"));
+        assert!(file_csp.contains("connect-src 'none'"));
+        assert!(file_csp.contains("form-action 'none'"));
+        assert!(!file_csp.contains("allow-same-origin"));
+
+        // Verify browser POST /api/config without X-WHV-Request or with Origin: null is rejected
+        let null_origin_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config")
+                    .header("origin", "null")
+                    .header("host", "127.0.0.1:8001")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"max_tree_depth":1}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(null_origin_resp.status(), StatusCode::FORBIDDEN);
+
+        let no_hdr_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/config")
+                    .header("origin", "http://127.0.0.1:8001")
+                    .header("host", "127.0.0.1:8001")
+                    .header("sec-fetch-site", "same-origin")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"max_tree_depth":1}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_hdr_resp.status(), StatusCode::FORBIDDEN);
 
         // 1. GET / returns HTML shell with strict CSP
         let resp = app
@@ -855,6 +960,13 @@ mod tests {
         let resp = app
             .clone()
             .oneshot(Request::builder().uri("/files/secret.bin").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/files/data.bin").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
