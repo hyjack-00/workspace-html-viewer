@@ -195,6 +195,7 @@ pub struct AgentManager {
     jobs: RwLock<HashMap<String, AgentJob>>,
     dsh_sessions: RwLock<HashMap<String, String>>,
     conversations: RwLock<HashMap<String, PageConversation>>,
+    active_stage2: RwLock<HashMap<String, (String, tokio::task::AbortHandle)>>,
     stage1_sem: Semaphore,
     stage2_sem: Semaphore,
     seq: AtomicU64,
@@ -222,6 +223,7 @@ impl AgentManager {
             jobs: RwLock::new(HashMap::new()),
             dsh_sessions: RwLock::new(HashMap::new()),
             conversations: RwLock::new(HashMap::new()),
+            active_stage2: RwLock::new(HashMap::new()),
             stage1_sem: Semaphore::new(4),
             stage2_sem: Semaphore::new(2),
             seq: AtomicU64::new(1),
@@ -291,6 +293,7 @@ impl AgentManager {
 
     pub fn reset_page_history(&self, html_path: Option<&str>) {
         let key = Self::page_key(html_path);
+        self.cancel_active_stage2(&key);
         let removed = self.conversations.write().unwrap().remove(&key);
         if let Some(conv) = removed {
             self.dsh_sessions
@@ -298,6 +301,69 @@ impl AgentManager {
                 .unwrap()
                 .remove(&conv.conversation_id);
         }
+    }
+
+    /// Cancel any in-flight Stage 2 job for this page so at most one Stage 2 runs per page.
+    fn cancel_active_stage2(&self, page_key: &str) {
+        let prev = self.active_stage2.write().unwrap().remove(page_key);
+        if let Some((old_job_id, handle)) = prev {
+            handle.abort();
+            self.update_job(&old_job_id, |v| {
+                if v.status == "running" {
+                    v.status = "superseded".to_string();
+                    v.summary_note = "已合并到后续提问继续核查".to_string();
+                }
+            });
+        }
+    }
+
+    /// Build authoritative multi-turn history from backend store, merging completed Stage 2
+    /// refinements into prior assistant turns so Stage 1 & Stage 2 stay strictly consistent.
+    fn build_authoritative_history(&self, page_key: &str) -> Vec<ChatMessage> {
+        let conv_opt = self.conversations.read().unwrap().get(page_key).cloned();
+        let Some(conv) = conv_opt else {
+            return Vec::new();
+        };
+        let jobs_guard = self.jobs.read().unwrap();
+        let len = conv.messages.len();
+        let start = len.saturating_sub(8);
+        let mut out = Vec::new();
+        for turn in &conv.messages[start..] {
+            if turn.role == "assistant" {
+                let mut merged = turn.content.clone();
+                if let Some(job_id) = turn.job_id.as_deref() {
+                    if let Some(job) = jobs_guard.get(job_id) {
+                        if job.view.status == "done"
+                            && job.view.needs_update
+                            && !job.view.updated_answer.is_empty()
+                        {
+                            merged.push_str("\n\n[后台精读已核实更新]\n");
+                            merged.push_str(&job.view.updated_answer);
+                        }
+                    }
+                }
+                let capped: String = merged.chars().take(1800).collect();
+                if !capped.trim().is_empty() {
+                    out.push(ChatMessage {
+                        role: "assistant".to_string(),
+                        content: Some(capped),
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
+                }
+            } else {
+                let capped: String = turn.content.chars().take(1200).collect();
+                if !capped.trim().is_empty() {
+                    out.push(ChatMessage {
+                        role: "user".to_string(),
+                        content: Some(capped),
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
+                }
+            }
+        }
+        out
     }
 
     fn record_turn(
@@ -427,6 +493,10 @@ impl AgentManager {
 
         let dir_context = self.summaries.format_for_prompt(html_path.as_deref());
 
+        let page_key = Self::page_key(html_path.as_deref());
+        // Single-flight Stage 2 per page: supersede any still-running Stage 2 job before starting a new turn.
+        self.cancel_active_stage2(&page_key);
+
         let mut messages = Vec::new();
         messages.push(ChatMessage {
             role: "system".to_string(),
@@ -435,23 +505,28 @@ impl AgentManager {
             tool_call_id: None,
         });
 
-        // Include recent conversation turns (up to 6) for follow-up questions.
-        let hist_len = req.history.len();
-        let start = hist_len.saturating_sub(6);
-        for turn in &req.history[start..] {
-            let role = if turn.role == "assistant" {
-                "assistant"
-            } else {
-                "user"
-            };
-            let content: String = turn.content.chars().take(1200).collect();
-            if !content.trim().is_empty() {
-                messages.push(ChatMessage {
-                    role: role.to_string(),
-                    content: Some(content),
-                    tool_calls: None,
-                    tool_call_id: None,
-                });
+        // Prefer backend authoritative history (includes completed Stage 2 corrections); fall back to client history.
+        let backend_history = self.build_authoritative_history(&page_key);
+        if !backend_history.is_empty() {
+            messages.extend(backend_history);
+        } else {
+            let hist_len = req.history.len();
+            let start = hist_len.saturating_sub(6);
+            for turn in &req.history[start..] {
+                let role = if turn.role == "assistant" {
+                    "assistant"
+                } else {
+                    "user"
+                };
+                let content: String = turn.content.chars().take(1200).collect();
+                if !content.trim().is_empty() {
+                    messages.push(ChatMessage {
+                        role: role.to_string(),
+                        content: Some(content),
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
+                }
             }
         }
 
@@ -493,7 +568,6 @@ impl AgentManager {
         };
 
         // Server-owned conversation_id per page_key (prevents client session cross-talk).
-        let page_key = Self::page_key(html_path.as_deref());
         let conversation_id = self
             .conversations
             .read()
@@ -507,6 +581,24 @@ impl AgentManager {
                     self.seq.fetch_add(1, Ordering::Relaxed)
                 )
             });
+
+        let prior_context_for_stage2 = {
+            let hist = self.build_authoritative_history(&page_key);
+            if hist.is_empty() {
+                String::new()
+            } else {
+                let mut s = String::from("【本页历史已确认对话上下文】\n");
+                for m in hist {
+                    let tag = if m.role == "assistant" { "助手" } else { "用户" };
+                    if let Some(c) = m.content {
+                        let short: String = c.chars().take(600).collect();
+                        s.push_str(&format!("- {tag}: {short}\n"));
+                    }
+                }
+                s.push('\n');
+                s
+            }
+        };
 
         let should_run_stage2 = req.enable_stage2.unwrap_or(true);
         let backend_name = self.effective_stage2_backend().to_string();
@@ -534,14 +626,16 @@ impl AgentManager {
 
             let this = Arc::clone(self);
             let job_id_bg = id.clone();
+            let page_key_bg = page_key.clone();
             let conv_id_bg = conversation_id.clone();
             let html_path_bg = html_path.clone();
             let question_bg = question.clone();
             let stage1_bg = stage1_answer.clone();
-            let dir_ctx_bg = dir_context;
-            tokio::spawn(async move {
+            let dir_ctx_bg = format!("{prior_context_for_stage2}{dir_context}");
+            let handle = tokio::spawn(async move {
                 this.run_stage2_job(
                     job_id_bg,
+                    page_key_bg,
                     conv_id_bg,
                     html_path_bg,
                     question_bg,
@@ -550,6 +644,10 @@ impl AgentManager {
                 )
                 .await;
             });
+            self.active_stage2
+                .write()
+                .unwrap()
+                .insert(page_key.clone(), (id.clone(), handle.abort_handle()));
             (Some(id), "running".to_string())
         } else {
             (None, "skipped".to_string())
@@ -600,6 +698,7 @@ impl AgentManager {
     async fn run_stage2_job(
         &self,
         job_id: String,
+        page_key: String,
         conversation_id: String,
         html_path: Option<String>,
         question: String,
@@ -672,6 +771,11 @@ impl AgentManager {
                     v.duration_ms = elapsed;
                 });
             }
+        }
+        // Clear active_stage2 entry if it still points to this job.
+        let mut active = self.active_stage2.write().unwrap();
+        if active.get(&page_key).map(|(id, _)| id.as_str()) == Some(job_id.as_str()) {
+            active.remove(&page_key);
         }
     }
 
@@ -1631,6 +1735,15 @@ mod tests {
         assert_eq!(hist.conversation_id.as_deref(), Some("conv-42"));
         assert_eq!(hist.messages.len(), 2);
         assert_eq!(hist.messages[1].job.as_ref().unwrap().updated_answer, "补充结论");
+
+        // Authoritative history merges Stage 2 verified refinement into assistant turn
+        let merged = mgr.build_authoritative_history("proj/report.html");
+        assert_eq!(merged.len(), 2);
+        assert!(merged[1]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("补充结论"));
 
         mgr.reset_page_history(Some("proj/report.html"));
         let after = mgr.get_page_history(Some("proj/report.html"));

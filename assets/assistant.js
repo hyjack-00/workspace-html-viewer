@@ -49,6 +49,10 @@
         const filesEl = buildFilesDetails(job.files_read);
         if (filesEl) bubbleEl.appendChild(filesEl);
       }
+    } else if (job.status === "superseded") {
+      const muted = document.createElement("span");
+      muted.textContent = job.summary_note || "已合并到后续提问继续核查";
+      metaRow.appendChild(muted);
     } else {
       const muted = document.createElement("span");
       muted.textContent = "后台核查未完成（已保留初步结论）";
@@ -336,8 +340,22 @@
     return details;
   }
 
+  function supersedeActivePollsInUi() {
+    state.activePolls.clear();
+    if (!messagesEl) return;
+    const metas = messagesEl.querySelectorAll(".ai-stage-meta[data-job-running='1']");
+    for (const meta of metas) {
+      meta.removeAttribute("data-job-running");
+      meta.textContent = "";
+      const muted = document.createElement("span");
+      muted.textContent = "已合并到后续提问继续核查";
+      meta.appendChild(muted);
+    }
+  }
+
   function pollStage2(jobId, metaRow, bubbleEl) {
     state.activePolls.add(jobId);
+    metaRow.setAttribute("data-job-running", "1");
     let attempts = 0;
 
     const tick = async () => {
@@ -349,6 +367,7 @@
         });
         if (!res.ok || !state.activePolls.has(jobId)) {
           state.activePolls.delete(jobId);
+          metaRow.removeAttribute("data-job-running");
           return;
         }
         const job = await res.json();
@@ -358,6 +377,7 @@
           return;
         }
         state.activePolls.delete(jobId);
+        metaRow.removeAttribute("data-job-running");
         renderStage2Outcome(job, metaRow, bubbleEl, true);
       } catch (_err) {
         if (attempts < 45 && state.activePolls.has(jobId)) {
@@ -377,6 +397,9 @@
 
     state.busy = true;
     if (sendBtnEl) sendBtnEl.disabled = true;
+
+    // Single-flight UX: supersede any in-flight Stage 2 spinner from a previous turn.
+    supersedeActivePollsInUi();
 
     // Remove welcome card on first real message if it's the only child.
     if (
