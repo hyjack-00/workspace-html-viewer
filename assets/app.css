@@ -198,6 +198,10 @@ input:focus, select:focus, textarea:focus {
   font-family: var(--mono);
 }
 
+.recent-strip[hidden] {
+  display: none;
+}
+
 .recent-strip {
   display: flex;
   align-items: center;

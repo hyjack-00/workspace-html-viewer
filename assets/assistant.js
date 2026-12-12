@@ -480,11 +480,18 @@
   }
 
   function pollStage2(jobId, metaRow, bubbleEl) {
+    const pollSeq = state.restoreSeq;
     state.activePolls.add(jobId);
     metaRow.setAttribute("data-job-running", "1");
     let attempts = 0;
 
+    const isStillValid = () =>
+      pollSeq === state.restoreSeq &&
+      state.activePolls.has(jobId) &&
+      metaRow.isConnected;
+
     const finishStale = (msg) => {
+      if (pollSeq !== state.restoreSeq) return;
       state.activePolls.delete(jobId);
       metaRow.removeAttribute("data-job-running");
       metaRow.textContent = "";
@@ -494,19 +501,19 @@
     };
 
     const tick = async () => {
-      if (!state.activePolls.has(jobId)) return;
+      if (!isStillValid()) return;
       attempts += 1;
       try {
         const res = await fetch(`/api/agent/job/${encodeURIComponent(jobId)}`, {
           cache: "no-store",
         });
-        if (!state.activePolls.has(jobId)) return;
+        if (!isStillValid()) return;
         if (!res.ok) {
           finishStale("后台核查状态已失效（已保留初步结论）");
           return;
         }
         const job = await res.json();
-        if (!state.activePolls.has(jobId)) return;
+        if (!isStillValid()) return;
         if (job.status === "running" && attempts < 100) {
           setTimeout(tick, 1600);
           return;
@@ -519,9 +526,9 @@
           renderStage2Outcome(job, metaRow, bubbleEl, true);
         }
       } catch (_err) {
-        if (attempts < 100 && state.activePolls.has(jobId)) {
+        if (attempts < 100 && isStillValid()) {
           setTimeout(tick, 2200);
-        } else if (state.activePolls.has(jobId)) {
+        } else if (isStillValid()) {
           finishStale("后台核查连接中断（已保留初步结论）");
         }
       }
@@ -537,7 +544,11 @@
     state.busy = true;
     if (sendBtnEl) sendBtnEl.disabled = true;
 
-    // Fork semantics: keep any earlier turn's Stage 2 polling running independently in its own bubble.
+    const reqSeq = state.restoreSeq;
+    if (state.restorePromise) {
+      await state.restorePromise;
+      if (reqSeq !== state.restoreSeq) return;
+    }
 
     // Remove welcome card on first real message if it's the only child.
     if (
@@ -550,7 +561,6 @@
     appendUserBubble(q);
     const loadingBubble = appendLoadingBubble();
 
-    const reqSeq = state.restoreSeq;
     const historySnapshot = state.history.slice(-6);
     const controller = new AbortController();
     state.activeAbort = controller;
@@ -778,7 +788,7 @@
         if (state.restorePromise) {
           await state.restorePromise;
         }
-        if (state.history.length === 0 && !state.busy) {
+        if (state.htmlPath === relPath && state.history.length === 0 && !state.busy) {
           sendQuestion("请帮我快速看懂这个网页报告：它是什么、核心结论是什么？");
         }
       });
@@ -788,14 +798,27 @@
   window.WorkspaceAssistant = {
     async openForHtml(relPath, autoAnalyze = true) {
       const changed = state.htmlPath !== relPath;
+      if (!changed && state.busy) {
+        setDrawerOpen(true);
+        return;
+      }
       state.htmlPath = relPath;
       updateContextBar();
       setDrawerOpen(true);
       let hadHistory = state.history.length > 0;
+      let seq = state.restoreSeq;
       if (changed || !hadHistory) {
-        hadHistory = await restoreSession();
+        const p = restoreSession();
+        seq = state.restoreSeq;
+        hadHistory = await p;
       }
-      if (autoAnalyze && !hadHistory) {
+      if (
+        autoAnalyze &&
+        !hadHistory &&
+        state.htmlPath === relPath &&
+        seq === state.restoreSeq &&
+        !state.busy
+      ) {
         sendQuestion("请帮我快速看懂这个网页报告：它是什么、核心结论是什么？");
       }
     },

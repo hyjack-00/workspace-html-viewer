@@ -41,6 +41,7 @@
     hideDirHoverCard();
     hoverTimer = setTimeout(() => {
       hoverTimer = null;
+      if (!headerEl.isConnected) return;
       if (!hoverCardEl) {
         hoverCardEl = document.createElement("div");
         hoverCardEl.className = "dir-hover-card";
@@ -67,8 +68,10 @@
       }
 
       const rect = headerEl.getBoundingClientRect();
-      const top = Math.min(rect.bottom + 6, window.innerHeight - 150);
-      const left = Math.min(Math.max(12, rect.left + 20), window.innerWidth - 376);
+      const cardH = hoverCardEl.offsetHeight || 150;
+      const cardW = hoverCardEl.offsetWidth || 360;
+      const top = Math.min(rect.bottom + 6, window.innerHeight - cardH - 12);
+      const left = Math.min(Math.max(12, rect.left + 20), window.innerWidth - cardW - 12);
       hoverCardEl.style.top = `${Math.max(8, top)}px`;
       hoverCardEl.style.left = `${Math.max(8, left)}px`;
       hoverCardEl.classList.add("visible");
@@ -630,6 +633,7 @@
   }
 
   function renderTree() {
+    hideDirHoverCard();
     const t0 = performance.now();
     state.kbIndex = -1;
     renderRecentStrip();
@@ -789,6 +793,8 @@
       state.sessionCollapsed.delete(dirPath);
     }
     state.sessionTouched.delete(dirPath);
+    state.searchTouched.delete(dirPath);
+    state.searchCollapsed.delete(dirPath);
     renderTree();
     await persistConfig({ toggle_dir: dirPath, collapsed: shouldCollapse });
   }

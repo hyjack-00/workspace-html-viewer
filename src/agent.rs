@@ -905,7 +905,7 @@ impl AgentManager {
         cmd.arg("-")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stderr(std::process::Stdio::null());
 
         let mut child = cmd
             .spawn()
@@ -967,32 +967,73 @@ impl AgentManager {
                         let _ = child.kill().await;
                         break;
                     }
-                    let path_pointers = [
-                        "/input/file_path",
-                        "/input/path",
-                        "/input/dir",
-                        "/input/directory",
-                        "/input/root",
-                        "/input/cwd",
-                        "/arguments/file_path",
-                        "/arguments/path",
-                        "/arguments/dir",
-                        "/arguments/directory",
-                        "/arguments/root",
-                        "/arguments/cwd",
+                    // Inspect both `input` and `arguments` (including JSON-string encoded `arguments`),
+                    // checking all path/glob/pattern/paths fields fail-closed.
+                    let mut arg_objs: Vec<Value> = Vec::new();
+                    if let Some(inp) = v.get("input") {
+                        arg_objs.push(inp.clone());
+                    }
+                    if let Some(args) = v.get("arguments") {
+                        if let Some(s) = args.as_str() {
+                            match serde_json::from_str::<Value>(s) {
+                                Ok(parsed) => arg_objs.push(parsed),
+                                Err(_) => {
+                                    policy_violation =
+                                        Some("拦截无法解析的工具参数字符串".to_string());
+                                    let _ = child.kill().await;
+                                    break;
+                                }
+                            }
+                        } else {
+                            arg_objs.push(args.clone());
+                        }
+                    }
+                    let keys = [
+                        "file_path",
+                        "path",
+                        "dir",
+                        "directory",
+                        "root",
+                        "cwd",
+                        "pattern",
+                        "glob",
+                        "file",
+                        "target",
                     ];
-                    for ptr in path_pointers {
-                        if let Some(p) = v.pointer(ptr).and_then(|s| s.as_str()) {
-                            if !is_dsh_path_allowed(&self.root, p) {
-                                policy_violation =
-                                    Some(format!("拦截越界或敏感路径访问: {p}"));
-                                let _ = child.kill().await;
-                                break;
+                    for obj in &arg_objs {
+                        for k in keys {
+                            if let Some(p) = obj.get(k).and_then(|s| s.as_str()) {
+                                if !is_dsh_path_allowed(&self.root, p) {
+                                    policy_violation =
+                                        Some(format!("拦截越界或敏感路径访问: {p}"));
+                                    let _ = child.kill().await;
+                                    break;
+                                }
+                                if matches!(k, "file_path" | "path" | "file") {
+                                    let s = p.to_string();
+                                    if !files_read.contains(&s) && files_read.len() < 20 {
+                                        files_read.push(s);
+                                    }
+                                }
                             }
-                            let s = p.to_string();
-                            if !files_read.contains(&s) && files_read.len() < 20 {
-                                files_read.push(s);
+                        }
+                        if policy_violation.is_some() {
+                            break;
+                        }
+                        if let Some(arr) = obj.get("paths").and_then(|a| a.as_array()) {
+                            for item in arr {
+                                if let Some(p) = item.as_str() {
+                                    if !is_dsh_path_allowed(&self.root, p) {
+                                        policy_violation =
+                                            Some(format!("拦截越界或敏感路径访问: {p}"));
+                                        let _ = child.kill().await;
+                                        break;
+                                    }
+                                }
                             }
+                        }
+                        if policy_violation.is_some() {
+                            break;
                         }
                     }
                     if policy_violation.is_some() {
@@ -1290,7 +1331,7 @@ pub fn is_dsh_path_allowed(root: &Path, raw: &str) -> bool {
     if trimmed.is_empty() || trimmed == "." {
         return true;
     }
-    if trimmed.contains('\0') {
+    if trimmed.contains('\0') || trimmed.starts_with('~') {
         return false;
     }
     let p = Path::new(trimmed);
@@ -2823,6 +2864,7 @@ mod tests {
         fs::write(root.join(".env"), "SECRET=1").unwrap();
 
         assert!(is_dsh_path_allowed(&root, "ok.md"));
+        assert!(!is_dsh_path_allowed(&root, "~/.kube/config"));
         assert!(!is_dsh_path_allowed(&root, "/tmp/outside.txt"));
         assert!(!is_dsh_path_allowed(&root, "/home/user/.dsh/.env"));
         assert!(!is_dsh_path_allowed(&root, "../etc/passwd"));

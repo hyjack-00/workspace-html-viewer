@@ -18,8 +18,24 @@ echo "[2/3] Staging portable bundle at dist/${PKG_NAME}..."
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR/systemd"
 cp target/release/workspace-html-viewer "$STAGE_DIR/"
-cp systemd/workspace-html.service "$STAGE_DIR/systemd/"
 cp README.md REQUIREMENTS.md "$STAGE_DIR/"
+
+cat > "$STAGE_DIR/systemd/workspace-html.service" <<'EOF'
+[Unit]
+Description=Workspace HTML Viewer (Rust)
+After=network.target
+
+[Service]
+Type=simple
+# Update WorkingDirectory / ExecStart to where you extracted this bundle
+WorkingDirectory=/opt/workspace-html-viewer
+ExecStart=/opt/workspace-html-viewer/workspace-html-viewer --root /workspace --host 127.0.0.1 --port 8001 --scan-interval 60
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+EOF
 
 cat > "$STAGE_DIR/run.sh" <<'EOF'
 #!/usr/bin/env bash

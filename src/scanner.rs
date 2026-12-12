@@ -302,7 +302,7 @@ mod linux_fast {
 
                 while offset + 19 < nread {
                     let d_reclen = u16::from_ne_bytes([buf[offset + 16], buf[offset + 17]]) as usize;
-                    if d_reclen == 0 || offset + d_reclen > nread {
+                    if d_reclen < 20 || offset + d_reclen > nread {
                         break;
                     }
                     let d_type = buf[offset + 18];
@@ -330,14 +330,19 @@ mod linux_fast {
                         CStr::from_bytes_with_nul_unchecked(&name_slice[..=nul_pos])
                     };
 
-                    let is_dir = if d_type == libc::DT_DIR {
-                        true
+                    let (is_dir, is_symlink) = if d_type == libc::DT_DIR {
+                        (true, false)
+                    } else if d_type == libc::DT_LNK {
+                        (false, true)
                     } else if d_type == libc::DT_UNKNOWN {
                         fstatat_mtime_and_mode(dir_fd, name_cstr, false)
-                            .map(|(st, _, _)| (st.st_mode & libc::S_IFMT) == libc::S_IFDIR)
-                            .unwrap_or(false)
+                            .map(|(st, _, _)| {
+                                let fmt = st.st_mode & libc::S_IFMT;
+                                (fmt == libc::S_IFDIR, fmt == libc::S_IFLNK)
+                            })
+                            .unwrap_or((false, false))
                     } else {
-                        false
+                        (false, false)
                     };
 
                     if is_dir {
@@ -375,7 +380,7 @@ mod linux_fast {
                         continue;
                     }
 
-                    if d_type == libc::DT_LNK {
+                    if is_symlink {
                         let full = canonical_root.join(&child_rel);
                         match fs::canonicalize(&full) {
                             Ok(target) if target.starts_with(canonical_root) => {}

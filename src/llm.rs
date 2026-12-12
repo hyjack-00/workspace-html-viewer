@@ -286,14 +286,16 @@ impl DeepSeekClient {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动 dsh 速读失败: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(prompt.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("等待 dsh 速读返回失败: {e}"))?;
+        let output = tokio::time::timeout(std::time::Duration::from_secs(60), async move {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(prompt.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+            child.wait_with_output().await
+        })
+        .await
+        .map_err(|_| "dsh 速读超时 (60s)".to_string())?
+        .map_err(|e| format!("等待 dsh 速读返回失败: {e}"))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let mut final_text = String::new();

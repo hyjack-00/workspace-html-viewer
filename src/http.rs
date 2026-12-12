@@ -571,22 +571,15 @@ async fn post_api_ignore(
         return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
     }
 
-    let next_text = if let Some(rule) = payload.append_rule {
-        let cur = mgr.load_snapshot().ignore_text.clone();
-        let trimmed_rule = rule.trim();
-        if trimmed_rule.is_empty() {
-            cur
-        } else if cur.ends_with('\n') || cur.is_empty() {
-            format!("{cur}{trimmed_rule}\n")
-        } else {
-            format!("{cur}\n{trimmed_rule}\n")
-        }
+    let result = if let Some(rule) = payload.append_rule {
+        mgr.append_ignore_rule(&rule)
     } else {
-        payload.ignore
+        mgr.update_ignore(&payload.ignore)
+            .map(|rem| (rem, payload.ignore))
     };
 
-    match mgr.update_ignore(&next_text) {
-        Ok(remaining) => (
+    match result {
+        Ok((remaining, next_text)) => (
             StatusCode::OK,
             Json(serde_json::json!({
                 "ok": true,

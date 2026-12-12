@@ -198,6 +198,10 @@
   color: #ffffff;
 }
 
+.ai-context-bar[hidden] {
+  display: none;
+}
+
 .ai-context-bar {
   display: flex;
   align-items: center;

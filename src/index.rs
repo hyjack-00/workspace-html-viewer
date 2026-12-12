@@ -382,9 +382,29 @@ impl IndexManager {
     }
 
     /// Update `.viewerignore`, immediately filter in-memory snapshot (<1ms),
+    /// Atomically append a single ignore rule under `ignore_lock` (prevents lost-update races).
+    pub fn append_ignore_rule(&self, rule: &str) -> std::io::Result<(usize, String)> {
+        let _guard = self.ignore_lock.lock().unwrap();
+        let trimmed = rule.trim();
+        let cur_text = self.snapshot.load().ignore_text.clone();
+        let next_text = if trimmed.is_empty() {
+            cur_text
+        } else if cur_text.ends_with('\n') || cur_text.is_empty() {
+            format!("{cur_text}{trimmed}\n")
+        } else {
+            format!("{cur_text}\n{trimmed}\n")
+        };
+        let remaining = self.update_ignore_locked(&next_text)?;
+        Ok((remaining, next_text))
+    }
+
     /// and schedule a background rescan (full if rules may have been removed, incremental if strictly added).
     pub fn update_ignore(&self, new_text: &str) -> std::io::Result<usize> {
         let _guard = self.ignore_lock.lock().unwrap();
+        self.update_ignore_locked(new_text)
+    }
+
+    fn update_ignore_locked(&self, new_text: &str) -> std::io::Result<usize> {
         let normalized = new_text.replace("\r\n", "\n");
         let matcher = IgnoreMatcher::from_text(&normalized);
 
@@ -441,10 +461,12 @@ impl IndexManager {
         let _pub = self.publish_lock.lock().unwrap();
         let cfg = {
             let mut guard = self.config_lock.lock().unwrap();
-            mutate(&mut guard);
-            guard.normalize();
-            save_config(&self.state_dir, &guard)?;
-            guard.clone()
+            let mut next = guard.clone();
+            mutate(&mut next);
+            next.normalize();
+            save_config(&self.state_dir, &next)?;
+            *guard = next.clone();
+            next
         };
 
         let cur = self.snapshot.load_full();
