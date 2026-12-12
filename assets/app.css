@@ -363,13 +363,6 @@ input:focus, select:focus, textarea:focus {
   flex-shrink: 0;
 }
 
-.folder-icon {
-  font-size: 13px;
-  line-height: 1;
-  flex-shrink: 0;
-  opacity: 0.85;
-}
-
 .folder-name {
   font-family: var(--mono);
   font-size: 13px;
@@ -518,19 +511,6 @@ input:focus, select:focus, textarea:focus {
 .file-row.indent-1,
 .file-row.indent-2,
 .file-row.indent-3 { padding-left: 8px; }
-
-.file-link-wrap {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.file-icon {
-  font-size: 12px;
-  opacity: 0.72;
-  flex-shrink: 0;
-}
 
 /* Hover-delayed directory detail tooltip */
 .dir-hover-card {

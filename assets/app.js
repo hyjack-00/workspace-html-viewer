@@ -347,21 +347,11 @@
     const rawHref = encodePathForHref(item.entry.path);
     const viewHref = "/view/" + item.entry.path.split("/").map(encodeURIComponent).join("/");
 
-    const linkWrap = document.createElement("div");
-    linkWrap.className = "file-link-wrap";
-
-    const fileIcon = document.createElement("span");
-    fileIcon.className = "file-icon";
-    fileIcon.textContent = "📄";
-
     const a = document.createElement("a");
     a.className = "file-link";
     a.href = viewHref;
     a.title = item.entry.path;
     appendHighlighted(a, item.displayPath, state.tokens);
-
-    linkWrap.appendChild(fileIcon);
-    linkWrap.appendChild(a);
 
     const actions = document.createElement("span");
     actions.className = "file-actions";
@@ -413,7 +403,7 @@
     size.className = "file-size";
     size.textContent = formatSize(item.entry.size);
 
-    row.appendChild(linkWrap);
+    row.appendChild(a);
     row.appendChild(actions);
     row.appendChild(mtime);
     row.appendChild(size);
@@ -509,10 +499,6 @@
     chevron.className = "chevron";
     chevron.textContent = collapsed ? "▸" : "▾";
 
-    const folderIcon = document.createElement("span");
-    folderIcon.className = "folder-icon";
-    folderIcon.textContent = collapsed ? "📁" : "📂";
-
     const nameEl = document.createElement("span");
     nameEl.className = "folder-name";
     nameEl.title = node.fullPath;
@@ -524,7 +510,6 @@
     countEl.textContent = isSearching ? `${node.totalCount} matched` : String(node.totalCount);
 
     left.appendChild(chevron);
-    left.appendChild(folderIcon);
     left.appendChild(nameEl);
     left.appendChild(countEl);
 
@@ -623,7 +608,6 @@
       }
       if (currentlyCollapsed) {
         chevron.textContent = "▾";
-        folderIcon.textContent = "📂";
         if (collapsedTag) {
           collapsedTag.remove();
           collapsedTag = null;
@@ -631,7 +615,6 @@
         mountBody();
       } else {
         chevron.textContent = "▸";
-        folderIcon.textContent = "📁";
         bodyEl.remove();
         bodyEl = null;
         if (state.tokens.length > 0 && !collapsedTag) {
