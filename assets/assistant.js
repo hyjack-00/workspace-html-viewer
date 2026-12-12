@@ -398,8 +398,7 @@
     state.busy = true;
     if (sendBtnEl) sendBtnEl.disabled = true;
 
-    // Single-flight UX: supersede any in-flight Stage 2 spinner from a previous turn.
-    supersedeActivePollsInUi();
+    // Fork semantics: keep any earlier turn's Stage 2 polling running independently in its own bubble.
 
     // Remove welcome card on first real message if it's the only child.
     if (

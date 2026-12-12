@@ -318,7 +318,8 @@ impl AgentManager {
     }
 
     /// Build authoritative multi-turn history from backend store, merging completed Stage 2
-    /// refinements into prior assistant turns so Stage 1 & Stage 2 stay strictly consistent.
+    /// refinements into prior assistant turns with strict sliding-window compaction so context
+    /// never accumulates unboundedly across forks or long sessions.
     fn build_authoritative_history(&self, page_key: &str) -> Vec<ChatMessage> {
         let conv_opt = self.conversations.read().unwrap().get(page_key).cloned();
         let Some(conv) = conv_opt else {
@@ -326,7 +327,7 @@ impl AgentManager {
         };
         let jobs_guard = self.jobs.read().unwrap();
         let len = conv.messages.len();
-        let start = len.saturating_sub(8);
+        let start = len.saturating_sub(6);
         let mut out = Vec::new();
         for turn in &conv.messages[start..] {
             if turn.role == "assistant" {
@@ -342,7 +343,7 @@ impl AgentManager {
                         }
                     }
                 }
-                let capped: String = merged.chars().take(1800).collect();
+                let capped: String = merged.chars().take(1200).collect();
                 if !capped.trim().is_empty() {
                     out.push(ChatMessage {
                         role: "assistant".to_string(),
@@ -352,7 +353,7 @@ impl AgentManager {
                     });
                 }
             } else {
-                let capped: String = turn.content.chars().take(1200).collect();
+                let capped: String = turn.content.chars().take(800).collect();
                 if !capped.trim().is_empty() {
                     out.push(ChatMessage {
                         role: "user".to_string(),
@@ -364,6 +365,27 @@ impl AgentManager {
             }
         }
         out
+    }
+
+    fn collect_verified_files(&self, page_key: &str) -> Vec<String> {
+        let conv_opt = self.conversations.read().unwrap().get(page_key).cloned();
+        let Some(conv) = conv_opt else {
+            return Vec::new();
+        };
+        let jobs_guard = self.jobs.read().unwrap();
+        let mut files = Vec::new();
+        for turn in &conv.messages {
+            if let Some(job_id) = turn.job_id.as_deref() {
+                if let Some(job) = jobs_guard.get(job_id) {
+                    for f in &job.view.files_read {
+                        if !files.contains(f) && files.len() < 12 {
+                            files.push(f.clone());
+                        }
+                    }
+                }
+            }
+        }
+        files
     }
 
     fn record_turn(
@@ -474,16 +496,19 @@ impl AgentManager {
             req.question.trim().chars().take(4000).collect()
         };
 
-        let _stage1_permit = self
-            .stage1_sem
-            .try_acquire()
-            .map_err(|_| "当前 AI 请求过多，请稍后再试".to_string())?;
+        let _stage1_permit = tokio::time::timeout(
+            Duration::from_secs(20),
+            self.stage1_sem.acquire(),
+        )
+        .await
+        .map_err(|_| "当前 AI 排队较忙，请稍后再试".to_string())?
+        .map_err(|_| "AI 服务内部信号量异常".to_string())?;
 
-        // Extract HTML preview if a target file is specified.
+        // Extract structured HTML digest (outline + head + embedded JSON + tail) if a target file is specified.
         let html_excerpt = if let Some(ref rel) = html_path {
             let root = self.root.clone();
             let rel_clone = rel.clone();
-            tokio::task::spawn_blocking(move || extract_html_text(&root, &rel_clone, 11_000))
+            tokio::task::spawn_blocking(move || extract_html_text(&root, &rel_clone, 8_200))
                 .await
                 .map_err(|e| format!("读取 HTML 失败: {e}"))?
                 .ok_or_else(|| format!("无法读取文件: {rel}"))?
@@ -494,8 +519,9 @@ impl AgentManager {
         let dir_context = self.summaries.format_for_prompt(html_path.as_deref());
 
         let page_key = Self::page_key(html_path.as_deref());
-        // Single-flight Stage 2 per page: supersede any still-running Stage 2 job before starting a new turn.
-        self.cancel_active_stage2(&page_key);
+        // Fork semantics: let any prior in-flight Stage 2 finish asynchronously in its own turn,
+        // while this new turn forks cleanly from the verified snapshot so far.
+        let has_inflight_stage2 = self.active_stage2.read().unwrap().contains_key(&page_key);
 
         let mut messages = Vec::new();
         messages.push(ChatMessage {
@@ -584,20 +610,26 @@ impl AgentManager {
 
         let prior_context_for_stage2 = {
             let hist = self.build_authoritative_history(&page_key);
-            if hist.is_empty() {
-                String::new()
-            } else {
-                let mut s = String::from("【本页历史已确认对话上下文】\n");
+            let verified_files = self.collect_verified_files(&page_key);
+            let mut s = String::new();
+            if !hist.is_empty() {
+                s.push_str("【分叉点前已确认对话上下文】\n");
                 for m in hist {
                     let tag = if m.role == "assistant" { "助手" } else { "用户" };
                     if let Some(c) = m.content {
-                        let short: String = c.chars().take(600).collect();
+                        let short: String = c.chars().take(500).collect();
                         s.push_str(&format!("- {tag}: {short}\n"));
                     }
                 }
                 s.push('\n');
-                s
             }
+            if !verified_files.is_empty() {
+                s.push_str(&format!(
+                    "【此前已查阅文件】{}\n\n",
+                    verified_files.join(", ")
+                ));
+            }
+            s
         };
 
         let should_run_stage2 = req.enable_stage2.unwrap_or(true);
@@ -632,6 +664,7 @@ impl AgentManager {
             let question_bg = question.clone();
             let stage1_bg = stage1_answer.clone();
             let dir_ctx_bg = format!("{prior_context_for_stage2}{dir_context}");
+            let forked_from_inflight = has_inflight_stage2;
             let handle = tokio::spawn(async move {
                 this.run_stage2_job(
                     job_id_bg,
@@ -641,6 +674,7 @@ impl AgentManager {
                     question_bg,
                     stage1_bg,
                     dir_ctx_bg,
+                    forked_from_inflight,
                 )
                 .await;
             });
@@ -695,6 +729,7 @@ impl AgentManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_stage2_job(
         &self,
         job_id: String,
@@ -704,6 +739,7 @@ impl AgentManager {
         question: String,
         stage1_answer: String,
         dir_context: String,
+        forked_from_inflight: bool,
     ) {
         let Ok(_permit) = self.stage2_sem.acquire().await else {
             return;
@@ -718,6 +754,7 @@ impl AgentManager {
                     &question,
                     &stage1_answer,
                     &dir_context,
+                    forked_from_inflight,
                 ),
             )
             .await
@@ -786,6 +823,7 @@ impl AgentManager {
         question: &str,
         stage1_answer: &str,
         dir_context: &str,
+        forked_from_inflight: bool,
     ) -> Result<(bool, String, String, Vec<String>), String> {
         let Some(dsh_bin) = self.dsh_bin.as_ref() else {
             return Err("dsh binary not found".to_string());
@@ -796,12 +834,15 @@ impl AgentManager {
         fs::write(&self.dsh_patch_path, DSH_READONLY_PATCH_YML)
             .map_err(|e| format!("写入 dsh 只读策略失败: {e}"))?;
 
-        let existing_session = self
-            .dsh_sessions
-            .read()
-            .unwrap()
-            .get(conversation_id)
-            .cloned();
+        let existing_session = if forked_from_inflight {
+            None
+        } else {
+            self.dsh_sessions
+                .read()
+                .unwrap()
+                .get(conversation_id)
+                .cloned()
+        };
 
         let html_dir = html_path
             .and_then(|p| Path::new(p).parent())
@@ -1510,16 +1551,174 @@ fn parse_stage2_result(raw: &str) -> (bool, String, String) {
 }
 
 pub fn extract_html_text(root: &Path, rel_path: &str, max_chars: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
     let full = safe_resolve(root, rel_path)?;
     if !full.is_file() {
         return None;
     }
     let mut f = fs::File::open(full).ok()?;
-    let mut buf = vec![0u8; 256 * 1024];
-    let n = std::io::Read::read(&mut f, &mut buf).ok()?;
-    buf.truncate(n);
-    let raw = String::from_utf8_lossy(&buf);
-    Some(strip_html_to_text(&raw, max_chars))
+    let file_len = f.metadata().ok().map(|m| m.len()).unwrap_or(0);
+
+    // For large HTML reports (>1.2MB), sample head 1MB + tail 256KB so we capture both KPIs/intro
+    // and final conclusions in <15ms without loading a 40MB file into memory.
+    let head_cap: usize = 1024 * 1024;
+    let tail_cap: usize = 256 * 1024;
+    let mut head_buf = vec![0u8; (file_len as usize).min(head_cap)];
+    let n_head = f.read(&mut head_buf).ok()?;
+    head_buf.truncate(n_head);
+    let head_str = String::from_utf8_lossy(&head_buf);
+
+    let tail_str = if file_len > (head_cap + tail_cap) as u64 {
+        let mut tbuf = vec![0u8; tail_cap];
+        if f.seek(SeekFrom::End(-(tail_cap as i64))).is_ok() {
+            if let Ok(nt) = f.read(&mut tbuf) {
+                tbuf.truncate(nt);
+                Some(String::from_utf8_lossy(&tbuf).into_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut digest = String::with_capacity(max_chars);
+    if file_len > 64 * 1024 {
+        digest.push_str(&format!("[报告体积] {} KB\n", file_len / 1024));
+    }
+
+    // 1. Document outline (H1-H3 headings across sampled HTML)
+    let headings = extract_html_headings(&head_str, 32);
+    if !headings.is_empty() {
+        digest.push_str("[全文目录结构]\n");
+        for h in &headings {
+            digest.push_str("- ");
+            digest.push_str(h);
+            digest.push('\n');
+        }
+        digest.push('\n');
+    }
+
+    // 2. Clean stripped head body text
+    let head_budget = (max_chars * 60 / 100).max(2000);
+    let head_text = strip_html_to_text(&head_str, head_budget + 1500);
+    let head_chars: Vec<char> = head_text.chars().collect();
+    digest.push_str("[正文核心内容]\n");
+    let take_head = head_chars.len().min(head_budget);
+    digest.extend(&head_chars[..take_head]);
+    digest.push('\n');
+
+    // 3. Embedded JSON/SPA data snippet (handles JS-rendered single-file reports like TraceFold)
+    if take_head < 1800 || head_str.contains("application/json") {
+        if let Some(json_snip) = extract_embedded_json_preview(&head_str, 1800) {
+            digest.push_str("\n[页面内嵌数据摘录]\n");
+            digest.push_str(&json_snip);
+            digest.push('\n');
+        }
+    }
+
+    // 4. Tail / Conclusion snippet for long reports
+    let tail_budget = max_chars.saturating_sub(digest.chars().count()).min(1500);
+    if tail_budget > 300 {
+        if let Some(ref ts) = tail_str {
+            let tail_text = strip_html_to_text(ts, tail_budget * 2);
+            let tchars: Vec<char> = tail_text.chars().collect();
+            if tchars.len() > 80 {
+                let start = tchars.len().saturating_sub(tail_budget);
+                digest.push_str("\n[报告结尾与总结片段]\n");
+                digest.extend(&tchars[start..]);
+            }
+        } else if head_chars.len() > head_budget + 200 {
+            let start = head_chars.len().saturating_sub(tail_budget);
+            digest.push_str("\n[报告后段内容片段]\n");
+            digest.extend(&head_chars[start..]);
+        }
+    }
+
+    Some(digest.chars().take(max_chars).collect())
+}
+
+fn extract_html_headings(html: &str, max_headings: usize) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 4 < bytes.len() && out.len() < max_headings {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'h'
+            && matches!(bytes[i + 2], b'1' | b'2' | b'3')
+            && matches!(bytes[i + 3], b'>' | b' ' | b'\t' | b'\n' | b'\r')
+        {
+            let lvl = bytes[i + 2] as char;
+            let close_tag = format!("</h{lvl}>");
+            if let Some(gt_rel) = lower[i..].find('>') {
+                let start = i + gt_rel + 1;
+                if let Some(end_rel) = lower[start..].find(&close_tag) {
+                    let raw_inner = &html[start..start + end_rel];
+                    let text = strip_html_to_text(raw_inner, 100)
+                        .replace('\n', " ")
+                        .trim()
+                        .to_string();
+                    if !text.is_empty() && !out.contains(&text) {
+                        out.push(text);
+                    }
+                    i = start + end_rel + close_tag.len();
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_embedded_json_preview(html: &str, max_chars: usize) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    // 1. Prefer <script type="application/json">...</script>
+    if let Some(pos) = lower.find("application/json") {
+        if let Some(gt) = lower[pos..].find('>') {
+            let start = pos + gt + 1;
+            if let Some(end) = lower[start..].find("</script") {
+                let snippet: String = html[start..start + end]
+                    .trim()
+                    .chars()
+                    .take(max_chars)
+                    .collect();
+                if snippet.len() > 20 {
+                    return Some(snippet);
+                }
+            }
+        }
+    }
+    // 2. Fallback: look for embedded JS data assignments like `= {"` or `= [{` inside <script>
+    let mut search_from = 0;
+    while let Some(spos) = lower[search_from..].find("<script") {
+        let abs_s = search_from + spos;
+        let Some(gt) = lower[abs_s..].find('>') else {
+            break;
+        };
+        let body_start = abs_s + gt + 1;
+        let Some(end_rel) = lower[body_start..].find("</script") else {
+            break;
+        };
+        let script_body = &html[body_start..body_start + end_rel];
+        for marker in ["= {\"", "= [{", "const DATA =", "window.__"] {
+            if let Some(mpos) = script_body.find(marker) {
+                let snippet: String = script_body[mpos..]
+                    .chars()
+                    .take(max_chars)
+                    .collect();
+                if snippet.len() > 40 {
+                    return Some(snippet);
+                }
+            }
+        }
+        search_from = body_start + end_rel + 8;
+    }
+    None
 }
 
 /// Lightweight, fast HTML-to-readable-text extractor that strips `<script>`, `<style>`, `<svg>`,
