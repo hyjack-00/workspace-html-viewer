@@ -170,6 +170,23 @@
     return /\.(md|markdown)$/i.test(String(relPath || ""));
   }
 
+  function hasMarkedAndPurify() {
+    return (
+      Boolean(window.marked && typeof window.marked.parse === "function") &&
+      Boolean(window.DOMPurify && typeof window.DOMPurify.sanitize === "function")
+    );
+  }
+
+  function slugifyHeading(text) {
+    return String(text || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s-]/gu, "")
+      .replace(/\s+/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "");
+  }
+
   function resolveRelativeWorkspacePath(baseRelPath, relHref) {
     const cleanBase = String(baseRelPath || "").replace(/^\/+/, "");
     const parts = cleanBase.split("/");
@@ -277,6 +294,19 @@
       }
     }
 
+    // Assign GitHub-style heading anchor IDs for in-page TOC navigation
+    if (baseRelPath) {
+      const usedIds = new Map();
+      for (const h of Array.from(container.querySelectorAll("h1, h2, h3, h4, h5, h6"))) {
+        if (h.id) continue;
+        const baseSlug = slugifyHeading(h.textContent);
+        if (!baseSlug) continue;
+        const count = usedIds.get(baseSlug) || 0;
+        usedIds.set(baseSlug, count + 1);
+        h.id = count === 0 ? baseSlug : `${baseSlug}-${count}`;
+      }
+    }
+
     // Disable interactive task-list checkboxes (read-only viewer)
     for (const cb of Array.from(container.querySelectorAll('input[type="checkbox"]'))) {
       cb.disabled = true;
@@ -333,14 +363,7 @@
   function renderSafeMarkdown(text) {
     const wrap = document.createElement("div");
     wrap.className = "ai-md";
-    if (
-      typeof window.marked === "object" &&
-      window.marked !== null &&
-      typeof window.marked.parse === "function" &&
-      typeof window.DOMPurify === "object" &&
-      window.DOMPurify !== null &&
-      typeof window.DOMPurify.sanitize === "function"
-    ) {
+    if (hasMarkedAndPurify()) {
       try {
         renderMarkedInto(wrap, text, { breaks: true, tableWrapClass: "ai-table-wrap" });
         return wrap;
@@ -926,23 +949,14 @@
           mdView.textContent = "";
           const body = document.createElement("div");
           body.className = "markdown-body";
-          if (
-            typeof window.marked === "object" &&
-            window.marked !== null &&
-            typeof window.marked.parse === "function" &&
-            typeof window.DOMPurify === "object" &&
-            window.DOMPurify !== null &&
-            typeof window.DOMPurify.sanitize === "function"
-          ) {
+          if (hasMarkedAndPurify()) {
             renderMarkedInto(body, mdText, {
               breaks: false,
               baseRelPath: relPath,
               tableWrapClass: "md-table-wrap",
             });
           } else {
-            const pre = document.createElement("pre");
-            pre.textContent = mdText;
-            body.appendChild(pre);
+            body.appendChild(renderSafeMarkdown(mdText));
           }
           mdView.appendChild(body);
         })
