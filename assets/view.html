@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <title>Report Viewer — Workspace HTML Viewer</title>
   <link rel="stylesheet" href="/assets/assistant.css"/>
+  <script src="/assets/marked.min.js" defer></script>
+  <script src="/assets/purify.min.js" defer></script>
   <script src="/assets/assistant.js" defer></script>
 </head>
 <body class="viewer-shell-body">
@@ -18,6 +20,7 @@
   </header>
   <main class="viewer-stage">
     <iframe id="reportFrame" class="report-frame" title="HTML Report" sandbox="allow-scripts"></iframe>
+    <article id="markdownView" class="markdown-view" hidden></article>
   </main>
 </body>
 </html>

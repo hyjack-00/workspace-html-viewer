@@ -1729,6 +1729,46 @@ pub fn extract_html_text_for_query(
     let mut f = fs::File::open(&full).ok()?;
     let file_len = f.metadata().ok().map(|m| m.len()).unwrap_or(0);
 
+    // Markdown files (.md / .markdown): pass clean Markdown text directly without HTML stripping.
+    let rel_lower = rel_path.to_ascii_lowercase();
+    if rel_lower.ends_with(".md") || rel_lower.ends_with(".markdown") {
+        let mut buf = vec![0u8; (file_len as usize).min(512 * 1024)];
+        let n = f.read(&mut buf).ok()?;
+        buf.truncate(n);
+        let text = String::from_utf8_lossy(&buf);
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() <= max_chars {
+            return Some(format!("[Markdown 完整正文]\n{text}"));
+        }
+        let mut out = String::with_capacity(max_chars);
+        out.push_str(&format!("[Markdown 文档体积] {} KB\n", file_len / 1024));
+        if let Some(q) = question {
+            let tokens = extract_query_tokens(q);
+            if !tokens.is_empty() {
+                let hits = scan_file_for_query_hits(&full, &tokens, 8, Duration::from_millis(25));
+                if !hits.is_empty() {
+                    out.push_str("[与问题直接相关的全文命中片段]\n");
+                    for h in hits {
+                        out.push_str("- ");
+                        out.push_str(&h);
+                        out.push('\n');
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+        let rem = max_chars.saturating_sub(out.chars().count());
+        let head_n = (rem * 75 / 100).min(chars.len());
+        let tail_n = rem.saturating_sub(head_n + 60).min(chars.len().saturating_sub(head_n));
+        out.push_str("[正文开头]\n");
+        out.extend(&chars[..head_n]);
+        if tail_n > 100 {
+            out.push_str("\n\n[正文结尾]\n");
+            out.extend(&chars[chars.len() - tail_n..]);
+        }
+        return Some(out.chars().take(max_chars).collect());
+    }
+
     // Sample head (up to 2MB), middle (256KB at 50% for >2.5MB files), and tail (512KB for >2MB files).
     let head_cap: usize = 2 * 1024 * 1024;
     let mid_cap: usize = 256 * 1024;
@@ -2882,5 +2922,19 @@ mod tests {
         assert!(scrubbed.contains("[REDACTED_SECRET]"));
         assert!(scrubbed.contains("[REDACTED_ENV_SECRET]"));
         assert!(scrubbed.contains("[REDACTED_PRIVATE_KEY]"));
+    }
+
+    #[test]
+    fn extract_markdown_preserves_syntax_without_html_stripping() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("notes.md");
+        let md = "# Design Spec\n\nUse `Vec<T>` for buffers.\n\n| Metric | Value |\n| --- | --- |\n| Latency | 12ms |\n\n```rust\nfn main() { println!(\"<ok>\"); }\n```\n";
+        fs::write(&md_path, md).unwrap();
+
+        let extracted = extract_html_text_for_query(dir.path(), "notes.md", Some("Latency"), 4000).unwrap();
+        assert!(extracted.contains("# Design Spec"));
+        assert!(extracted.contains("Vec<T>"));
+        assert!(extracted.contains("| Latency | 12ms |"));
+        assert!(extracted.contains("println!(\"<ok>\")"));
     }
 }

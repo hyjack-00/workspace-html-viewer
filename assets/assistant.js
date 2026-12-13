@@ -166,6 +166,123 @@
     return relPath.split("/").map(encodeURIComponent).join("/");
   }
 
+  function isMarkdownPath(relPath) {
+    return /\.(md|markdown)$/i.test(String(relPath || ""));
+  }
+
+  function resolveRelativeWorkspacePath(baseRelPath, relHref) {
+    const cleanBase = String(baseRelPath || "").replace(/^\/+/, "");
+    const parts = cleanBase.split("/");
+    parts.pop(); // remove filename to get directory
+    for (const seg of String(relHref || "").split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        if (parts.length === 0) return null;
+        parts.pop();
+      } else {
+        parts.push(seg);
+      }
+    }
+    return parts.join("/");
+  }
+
+  function renderMarkedInto(container, text, options = {}) {
+    const mdSource = String(text || "");
+    const rawHtml = window.marked.parse(mdSource, {
+      gfm: true,
+      breaks: Boolean(options.breaks),
+    });
+    const cleanHtml = window.DOMPurify.sanitize(rawHtml, {
+      USE_PROFILES: { html: true },
+      FORBID_TAGS: ["style", "script", "iframe", "object", "embed", "form", "svg", "math"],
+      FORBID_ATTR: ["style"],
+    });
+    container.innerHTML = cleanHtml;
+
+    // Wrap tables for horizontal scrolling
+    const tableWrapClass = options.tableWrapClass || "ai-table-wrap";
+    for (const tbl of Array.from(container.querySelectorAll("table"))) {
+      if (tbl.parentElement && tbl.parentElement.classList.contains(tableWrapClass)) continue;
+      const w = document.createElement("div");
+      w.className = tableWrapClass;
+      tbl.parentNode.insertBefore(w, tbl);
+      w.appendChild(tbl);
+    }
+
+    // Sanitize & rewrite links
+    const baseRelPath = options.baseRelPath || null;
+    for (const a of Array.from(container.querySelectorAll("a[href]"))) {
+      const href = (a.getAttribute("href") || "").trim();
+      if (!href) continue;
+      if (href.startsWith("#")) {
+        continue;
+      }
+      if (/^https?:\/\//i.test(href)) {
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        continue;
+      }
+      if (href.startsWith("/")) {
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        continue;
+      }
+      if (/^[a-z][a-z0-9+.-]*:/i.test(href)) {
+        // Disallow unknown schemes (mailto/javascript/data/etc.)
+        a.removeAttribute("href");
+        continue;
+      }
+      if (baseRelPath) {
+        const hashIdx = href.indexOf("#");
+        const pathAndQuery = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
+        const hash = hashIdx >= 0 ? href.slice(hashIdx) : "";
+        const qIdx = pathAndQuery.indexOf("?");
+        const rawPath = qIdx >= 0 ? pathAndQuery.slice(0, qIdx) : pathAndQuery;
+        let decodedPath = rawPath;
+        try {
+          decodedPath = decodeURIComponent(rawPath);
+        } catch (_e) {}
+        const resolved = resolveRelativeWorkspacePath(baseRelPath, decodedPath);
+        if (resolved) {
+          if (/\.(md|markdown|html|htm)$/i.test(resolved)) {
+            a.setAttribute("href", "/view/" + encodePathSegments(resolved) + hash);
+          } else {
+            a.setAttribute("href", "/files/" + encodePathSegments(resolved) + hash);
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+          }
+        } else {
+          a.removeAttribute("href");
+        }
+      } else {
+        a.removeAttribute("href");
+      }
+    }
+
+    // Rewrite relative image paths for workspace Markdown viewer
+    if (baseRelPath) {
+      for (const img of Array.from(container.querySelectorAll("img[src]"))) {
+        const src = (img.getAttribute("src") || "").trim();
+        if (!src || /^https?:\/\//i.test(src) || src.startsWith("/") || src.startsWith("data:")) {
+          continue;
+        }
+        let decodedSrc = src;
+        try {
+          decodedSrc = decodeURIComponent(src);
+        } catch (_e) {}
+        const resolved = resolveRelativeWorkspacePath(baseRelPath, decodedSrc);
+        if (resolved) {
+          img.setAttribute("src", "/files/" + encodePathSegments(resolved));
+        }
+      }
+    }
+
+    // Disable interactive task-list checkboxes (read-only viewer)
+    for (const cb of Array.from(container.querySelectorAll('input[type="checkbox"]'))) {
+      cb.disabled = true;
+    }
+  }
+
   function appendInlineMarkdown(parent, text) {
     const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\((?:https?:\/\/|\/)[^)\s]+\))/g;
     let last = 0;
@@ -216,6 +333,21 @@
   function renderSafeMarkdown(text) {
     const wrap = document.createElement("div");
     wrap.className = "ai-md";
+    if (
+      typeof window.marked === "object" &&
+      window.marked !== null &&
+      typeof window.marked.parse === "function" &&
+      typeof window.DOMPurify === "object" &&
+      window.DOMPurify !== null &&
+      typeof window.DOMPurify.sanitize === "function"
+    ) {
+      try {
+        renderMarkedInto(wrap, text, { breaks: true, tableWrapClass: "ai-table-wrap" });
+        return wrap;
+      } catch (_e) {
+        wrap.textContent = "";
+      }
+    }
     const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
     let listEl = null;
     let listTag = null;
@@ -770,8 +902,62 @@
     restoreSession();
 
     const fileUrl = "/files/" + encodePathSegments(relPath);
-    frame.src = fileUrl;
-    document.title = `${relPath.split("/").pop() || relPath} — HTML Viewer`;
+    const isMd = isMarkdownPath(relPath);
+    const mdView = document.getElementById("markdownView");
+    document.title = `${relPath.split("/").pop() || relPath} — ${isMd ? "Markdown" : "HTML"} Viewer`;
+
+    if (isMd && mdView) {
+      frame.hidden = true;
+      mdView.hidden = false;
+      mdView.textContent = "";
+      const loadingEl = document.createElement("div");
+      loadingEl.className = "markdown-status";
+      loadingEl.textContent = "正在加载 Markdown 文档…";
+      mdView.appendChild(loadingEl);
+
+      fetch(fileUrl, { cache: "no-store" })
+        .then(async (res) => {
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          return res.text();
+        })
+        .then((mdText) => {
+          mdView.textContent = "";
+          const body = document.createElement("div");
+          body.className = "markdown-body";
+          if (
+            typeof window.marked === "object" &&
+            window.marked !== null &&
+            typeof window.marked.parse === "function" &&
+            typeof window.DOMPurify === "object" &&
+            window.DOMPurify !== null &&
+            typeof window.DOMPurify.sanitize === "function"
+          ) {
+            renderMarkedInto(body, mdText, {
+              breaks: false,
+              baseRelPath: relPath,
+              tableWrapClass: "md-table-wrap",
+            });
+          } else {
+            const pre = document.createElement("pre");
+            pre.textContent = mdText;
+            body.appendChild(pre);
+          }
+          mdView.appendChild(body);
+        })
+        .catch((err) => {
+          mdView.textContent = "";
+          const errEl = document.createElement("div");
+          errEl.className = "markdown-status markdown-error";
+          errEl.textContent = `无法加载 Markdown 文件 (${relPath}): ${err && err.message ? err.message : err}`;
+          mdView.appendChild(errEl);
+        });
+    } else {
+      if (mdView) mdView.hidden = true;
+      frame.hidden = false;
+      frame.src = fileUrl;
+    }
 
     const pathEl = document.getElementById("viewerPath");
     if (pathEl) pathEl.textContent = relPath;
@@ -789,7 +975,11 @@
           await state.restorePromise;
         }
         if (state.htmlPath === relPath && state.history.length === 0 && !state.busy) {
-          sendQuestion("请帮我快速看懂这个网页报告：它是什么、核心结论是什么？");
+          sendQuestion(
+            isMd
+              ? "请帮我快速看懂这份文档：它是什么、核心结论是什么？"
+              : "请帮我快速看懂这个网页报告：它是什么、核心结论是什么？"
+          );
         }
       });
     }

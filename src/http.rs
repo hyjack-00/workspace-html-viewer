@@ -27,6 +27,8 @@ const APP_CSS: &str = include_str!("../assets/app.css");
 const APP_JS: &str = include_str!("../assets/app.js");
 const ASSISTANT_CSS: &str = include_str!("../assets/assistant.css");
 const ASSISTANT_JS: &str = include_str!("../assets/assistant.js");
+const MARKED_JS: &str = include_str!("../assets/vendor/marked.min.js");
+const PURIFY_JS: &str = include_str!("../assets/vendor/purify.min.js");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -134,10 +136,12 @@ static ASSET_CSS: OnceLock<PrecompressedAsset> = OnceLock::new();
 static ASSET_JS: OnceLock<PrecompressedAsset> = OnceLock::new();
 static ASSET_ASSISTANT_CSS: OnceLock<PrecompressedAsset> = OnceLock::new();
 static ASSET_ASSISTANT_JS: OnceLock<PrecompressedAsset> = OnceLock::new();
+static ASSET_MARKED_JS: OnceLock<PrecompressedAsset> = OnceLock::new();
+static ASSET_PURIFY_JS: OnceLock<PrecompressedAsset> = OnceLock::new();
 
 const STATIC_SUFFIXES: &[&str] = &[
-    "html", "htm", "css", "js", "mjs", "json", "txt", "md", "png", "jpg", "jpeg", "gif", "svg",
-    "webp", "ico", "woff", "woff2", "ttf", "otf", "map", "csv",
+    "html", "htm", "css", "js", "mjs", "json", "txt", "md", "markdown", "png", "jpg", "jpeg",
+    "gif", "svg", "webp", "ico", "woff", "woff2", "ttf", "otf", "map", "csv",
 ];
 
 const CHARSET_EXPLICIT_TYPES: &[&str] = &[
@@ -357,6 +361,30 @@ async fn get_assistant_js(headers: HeaderMap) -> Response {
                 ASSISTANT_JS,
                 "application/javascript; charset=utf-8",
                 "public, max-age=300",
+            )
+        })
+        .serve(&headers)
+}
+
+async fn get_marked_js(headers: HeaderMap) -> Response {
+    ASSET_MARKED_JS
+        .get_or_init(|| {
+            PrecompressedAsset::build(
+                MARKED_JS,
+                "application/javascript; charset=utf-8",
+                "public, max-age=86400",
+            )
+        })
+        .serve(&headers)
+}
+
+async fn get_purify_js(headers: HeaderMap) -> Response {
+    ASSET_PURIFY_JS
+        .get_or_init(|| {
+            PrecompressedAsset::build(
+                PURIFY_JS,
+                "application/javascript; charset=utf-8",
+                "public, max-age=86400",
             )
         })
         .serve(&headers)
@@ -734,6 +762,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/assets/app.js", get(get_app_js))
         .route("/assets/assistant.css", get(get_assistant_css))
         .route("/assets/assistant.js", get(get_assistant_js))
+        .route("/assets/marked.min.js", get(get_marked_js))
+        .route("/assets/purify.min.js", get(get_purify_js))
         .route("/api/index", get(get_api_index))
         .route("/api/config", post(post_api_config))
         .route("/api/ignore", post(post_api_ignore))
