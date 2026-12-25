@@ -299,7 +299,7 @@ async fn security_headers_middleware(
         // Isolate all viewed HTML/SVG reports into an opaque null origin with zero network/API/form access.
         "sandbox allow-scripts; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
     } else if is_view_route {
-        "default-src 'self'; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+        "default-src 'self'; img-src 'self' data:; frame-src 'self'; base-uri 'none'; frame-ancestors 'none'"
     } else {
         "default-src 'self'; base-uri 'none'; frame-ancestors 'none'"
     };

@@ -202,6 +202,7 @@ pub struct AgentManager {
     jobs: RwLock<HashMap<String, AgentJob>>,
     dsh_sessions: RwLock<HashMap<String, String>>,
     conversations: RwLock<HashMap<String, PageConversation>>,
+    reset_gen: RwLock<HashMap<String, u64>>,
     active_stage2: RwLock<HashMap<String, Vec<(String, tokio::task::AbortHandle)>>>,
     stage1_sem: Semaphore,
     stage2_sem: Semaphore,
@@ -230,6 +231,7 @@ impl AgentManager {
             jobs: RwLock::new(HashMap::new()),
             dsh_sessions: RwLock::new(HashMap::new()),
             conversations: RwLock::new(HashMap::new()),
+            reset_gen: RwLock::new(HashMap::new()),
             active_stage2: RwLock::new(HashMap::new()),
             stage1_sem: Semaphore::new(4),
             stage2_sem: Semaphore::new(2),
@@ -299,8 +301,22 @@ impl AgentManager {
         }
     }
 
+    fn current_reset_gen(&self, page_key: &str) -> u64 {
+        self.reset_gen
+            .read()
+            .unwrap()
+            .get(page_key)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn reset_page_history(&self, html_path: Option<&str>) {
         let key = Self::page_key(html_path);
+        {
+            let mut gen_guard = self.reset_gen.write().unwrap();
+            let g = gen_guard.entry(key.clone()).or_insert(0);
+            *g = g.wrapping_add(1);
+        }
         self.cancel_active_stage2(&key);
         let removed = self.conversations.write().unwrap().remove(&key);
         if let Some(conv) = removed {
@@ -339,41 +355,47 @@ impl AgentManager {
         let len = conv.messages.len();
         let start = len.saturating_sub(6);
         let mut out = Vec::new();
-        for turn in &conv.messages[start..] {
-            if turn.role == "assistant" {
-                let mut merged = turn.content.clone();
-                if let Some(job_id) = turn.job_id.as_deref() {
-                    if let Some(job) = jobs_guard.get(job_id) {
-                        if job.view.status == "done" && !job.view.updated_answer.is_empty() {
-                            if merged.trim().is_empty() || turn.mode == "deep" {
-                                merged = job.view.updated_answer.clone();
-                            } else if job.view.needs_update {
-                                merged.push_str("\n\n[后台精读已核实更新]\n");
-                                merged.push_str(&job.view.updated_answer);
+        let slice = &conv.messages[start..];
+        let mut i = 0usize;
+        while i < slice.len() {
+            let turn = &slice[i];
+            if turn.role == "user" {
+                let u_capped: String = turn.content.chars().take(800).collect();
+                if i + 1 < slice.len() && slice[i + 1].role == "assistant" {
+                    let asst = &slice[i + 1];
+                    let mut merged = asst.content.clone();
+                    if let Some(job_id) = asst.job_id.as_deref() {
+                        if let Some(job) = jobs_guard.get(job_id) {
+                            if job.view.status == "done" && !job.view.updated_answer.is_empty() {
+                                if merged.trim().is_empty() || asst.mode == "deep" {
+                                    merged = job.view.updated_answer.clone();
+                                } else if job.view.needs_update {
+                                    merged.push_str("\n\n[后台精读已核实更新]\n");
+                                    merged.push_str(&job.view.updated_answer);
+                                }
                             }
                         }
                     }
-                }
-                let capped: String = merged.chars().take(1200).collect();
-                if !capped.trim().is_empty() {
-                    out.push(ChatMessage {
-                        role: "assistant".to_string(),
-                        content: Some(capped),
-                        tool_calls: None,
-                        tool_call_id: None,
-                    });
-                }
-            } else {
-                let capped: String = turn.content.chars().take(800).collect();
-                if !capped.trim().is_empty() {
-                    out.push(ChatMessage {
-                        role: "user".to_string(),
-                        content: Some(capped),
-                        tool_calls: None,
-                        tool_call_id: None,
-                    });
+                    let a_capped: String = merged.chars().take(1200).collect();
+                    if !u_capped.trim().is_empty() && !a_capped.trim().is_empty() {
+                        out.push(ChatMessage {
+                            role: "user".to_string(),
+                            content: Some(u_capped),
+                            tool_calls: None,
+                            tool_call_id: None,
+                        });
+                        out.push(ChatMessage {
+                            role: "assistant".to_string(),
+                            content: Some(a_capped),
+                            tool_calls: None,
+                            tool_call_id: None,
+                        });
+                    }
+                    i += 2;
+                    continue;
                 }
             }
+            i += 1;
         }
         out
     }
@@ -399,6 +421,7 @@ impl AgentManager {
         files
     }
 
+    #[cfg(test)]
     fn record_turn(
         &self,
         html_path: Option<&str>,
@@ -408,7 +431,9 @@ impl AgentManager {
         stage1_ms: u64,
         job_id: Option<&str>,
     ) {
-        self.record_turn_with_mode(
+        let key = Self::page_key(html_path);
+        let gen = self.current_reset_gen(&key);
+        let _ = self.record_turn_with_mode(
             html_path,
             conversation_id,
             question,
@@ -416,6 +441,7 @@ impl AgentManager {
             stage1_ms,
             job_id,
             "fast",
+            gen,
         );
     }
 
@@ -429,8 +455,12 @@ impl AgentManager {
         stage1_ms: u64,
         job_id: Option<&str>,
         mode: &str,
-    ) {
+        expected_reset_gen: u64,
+    ) -> String {
         let key = Self::page_key(html_path);
+        if self.current_reset_gen(&key) != expected_reset_gen {
+            return conversation_id.to_string();
+        }
         let now = now_ms();
         let mut guard = self.conversations.write().unwrap();
         if !guard.contains_key(&key) && guard.len() >= MAX_SESSIONS_KEPT {
@@ -447,7 +477,7 @@ impl AgentManager {
             updated_at_ms: now,
             messages: Vec::new(),
         });
-        entry.conversation_id = conversation_id.to_string();
+        let authoritative_id = entry.conversation_id.clone();
         entry.updated_at_ms = now;
         entry.messages.push(StoredTurn {
             role: "user".to_string(),
@@ -467,9 +497,19 @@ impl AgentManager {
             let drain = entry.messages.len() - 40;
             entry.messages.drain(0..drain);
         }
+        authoritative_id
     }
 
-    fn update_turn_content_for_job(&self, page_key: &str, job_id: &str, content: &str) {
+    fn update_turn_content_for_job(
+        &self,
+        page_key: &str,
+        job_id: &str,
+        content: &str,
+        expected_reset_gen: u64,
+    ) {
+        if self.current_reset_gen(page_key) != expected_reset_gen {
+            return;
+        }
         let mut guard = self.conversations.write().unwrap();
         if let Some(conv) = guard.get_mut(page_key) {
             for turn in conv.messages.iter_mut().rev() {
@@ -552,24 +592,6 @@ impl AgentManager {
         .map_err(|_| "当前 AI 排队较忙，请稍后再试".to_string())?
         .map_err(|_| "AI 服务内部信号量异常".to_string())?;
 
-        // Extract rich lossless/multi-zone HTML digest (up to 28,000 chars: full text for <26k reports,
-        // or outline + query hits + head + embedded JSON + middle + tail for multi-MB reports).
-        let html_excerpt = if let Some(ref rel) = html_path {
-            let root = self.root.clone();
-            let rel_clone = rel.clone();
-            let q_clone = question.clone();
-            tokio::task::spawn_blocking(move || {
-                extract_html_text_for_query(&root, &rel_clone, Some(&q_clone), 28_000)
-            })
-            .await
-            .map_err(|e| format!("读取 HTML 失败: {e}"))?
-            .ok_or_else(|| format!("无法读取文件: {rel}"))?
-        } else {
-            String::new()
-        };
-
-        let dir_context = self.summaries.format_for_prompt(html_path.as_deref());
-
         let mode = match req
             .mode
             .as_deref()
@@ -580,9 +602,28 @@ impl AgentManager {
             Some("fast") => "fast",
             _ => "fast",
         };
+        let digest_budget = if mode == "deep" { 18_000 } else { 28_000 };
+
+        // Extract rich lossless/multi-zone HTML/Markdown digest sized directly to mode budget
+        // so `[正文结尾]` is never chopped off by downstream re-truncation.
+        let html_excerpt = if let Some(ref rel) = html_path {
+            let root = self.root.clone();
+            let rel_clone = rel.clone();
+            let q_clone = question.clone();
+            tokio::task::spawn_blocking(move || {
+                extract_html_text_for_query(&root, &rel_clone, Some(&q_clone), digest_budget)
+            })
+            .await
+            .map_err(|e| format!("读取文档失败: {e}"))?
+            .ok_or_else(|| format!("无法读取文件: {rel}"))?
+        } else {
+            String::new()
+        };
+
+        let dir_context = self.summaries.format_for_prompt(html_path.as_deref());
 
         let page_key = Self::page_key(html_path.as_deref());
-        // Server-owned conversation_id per page_key (prevents client session cross-talk).
+        let start_reset_gen = self.current_reset_gen(&page_key);
         let conversation_id = self
             .conversations
             .read()
@@ -609,12 +650,11 @@ impl AgentManager {
 
         // Deep mode: directly run a single cohesive repo-reading job (no Stage 1 throwaway + addendum).
         if mode == "deep" {
-            let prior_context = {
+            let recent_history = {
                 let hist = self.build_authoritative_history(&page_key);
                 let verified_files = self.collect_verified_files(&page_key);
                 let mut s = String::new();
                 if !hist.is_empty() {
-                    s.push_str("【此前对话上下文】\n");
                     for m in hist {
                         let tag = if m.role == "assistant" { "助手" } else { "用户" };
                         if let Some(c) = m.content {
@@ -622,11 +662,10 @@ impl AgentManager {
                             s.push_str(&format!("- {tag}: {short}\n"));
                         }
                     }
-                    s.push('\n');
                 }
                 if !verified_files.is_empty() {
                     s.push_str(&format!(
-                        "【此前已查阅文件】{}\n\n",
+                        "\n此前已查阅文件：{}\n",
                         verified_files.join(", ")
                     ));
                 }
@@ -653,7 +692,7 @@ impl AgentManager {
                 },
             };
             self.insert_job(id.clone(), job);
-            self.record_turn_with_mode(
+            let conversation_id = self.record_turn_with_mode(
                 html_path.as_deref(),
                 &conversation_id,
                 &question,
@@ -661,6 +700,7 @@ impl AgentManager {
                 0,
                 Some(&id),
                 "deep",
+                start_reset_gen,
             );
 
             let this = Arc::clone(self);
@@ -670,27 +710,31 @@ impl AgentManager {
             let html_path_bg = html_path.clone();
             let question_bg = question.clone();
             let html_excerpt_bg = html_excerpt;
-            let dir_ctx_bg = format!("{prior_context}{dir_context}");
+            let dir_ctx_bg = dir_context;
+            let hist_bg = recent_history;
             let forked_from_inflight = has_inflight_stage2;
-            let handle = tokio::spawn(async move {
-                this.run_deep_job(
-                    job_id_bg,
-                    page_key_bg,
-                    conv_id_bg,
-                    html_path_bg,
-                    question_bg,
-                    html_excerpt_bg,
-                    dir_ctx_bg,
-                    forked_from_inflight,
-                )
-                .await;
-            });
-            self.active_stage2
-                .write()
-                .unwrap()
-                .entry(page_key)
-                .or_default()
-                .push((id.clone(), handle.abort_handle()));
+            {
+                let mut active = self.active_stage2.write().unwrap();
+                let handle = tokio::spawn(async move {
+                    this.run_deep_job(
+                        job_id_bg,
+                        page_key_bg,
+                        conv_id_bg,
+                        html_path_bg,
+                        question_bg,
+                        html_excerpt_bg,
+                        dir_ctx_bg,
+                        hist_bg,
+                        forked_from_inflight,
+                        start_reset_gen,
+                    )
+                    .await;
+                });
+                active
+                    .entry(page_key)
+                    .or_default()
+                    .push((id.clone(), handle.abort_handle()));
+            }
 
             return Ok(AnalyzeResponse {
                 conversation_id,
@@ -776,7 +820,7 @@ impl AgentManager {
             redact_secrets(&clean_s1)
         };
 
-        self.record_turn_with_mode(
+        let conversation_id = self.record_turn_with_mode(
             html_path.as_deref(),
             &conversation_id,
             &question,
@@ -784,6 +828,7 @@ impl AgentManager {
             stage1_ms,
             None,
             "fast",
+            start_reset_gen,
         );
 
         Ok(AnalyzeResponse {
@@ -830,9 +875,28 @@ impl AgentManager {
         question: String,
         html_excerpt: String,
         dir_context: String,
+        recent_history: String,
         forked_from_inflight: bool,
+        start_reset_gen: u64,
     ) {
-        let Ok(_permit) = self.stage2_sem.acquire().await else {
+        let Ok(_permit) = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.stage2_sem.acquire(),
+        )
+        .await
+        .map_err(|_| ())
+        .and_then(|r| r.map_err(|_| ())) else {
+            self.update_job(&job_id, |v| {
+                v.status = "error".to_string();
+                v.error = Some("精读队列繁忙超时，请稍后重试".to_string());
+            });
+            let mut active = self.active_stage2.write().unwrap();
+            if let Some(list) = active.get_mut(&page_key) {
+                list.retain(|(id, _)| id != &job_id);
+                if list.is_empty() {
+                    active.remove(&page_key);
+                }
+            }
             return;
         };
         let t0 = Instant::now();
@@ -845,6 +909,7 @@ impl AgentManager {
                     &question,
                     &html_excerpt,
                     &dir_context,
+                    &recent_history,
                     forked_from_inflight,
                 ),
             )
@@ -859,6 +924,7 @@ impl AgentManager {
                     &question,
                     &html_excerpt,
                     &dir_context,
+                    &recent_history,
                 ),
             )
             .await
@@ -876,7 +942,12 @@ impl AgentManager {
                 } else {
                     redact_secrets(&cleaned)
                 };
-                self.update_turn_content_for_job(&page_key, &job_id, &safe_answer);
+                self.update_turn_content_for_job(
+                    &page_key,
+                    &job_id,
+                    &safe_answer,
+                    start_reset_gen,
+                );
                 self.update_job(&job_id, |v| {
                     v.status = "done".to_string();
                     v.backend = backend.to_string();
@@ -905,7 +976,6 @@ impl AgentManager {
                 });
             }
         }
-        // Remove this job from active_stage2 list for page_key.
         let mut active = self.active_stage2.write().unwrap();
         if let Some(list) = active.get_mut(&page_key) {
             list.retain(|(id, _)| id != &job_id);
@@ -915,6 +985,7 @@ impl AgentManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_deep_dsh(
         &self,
         conversation_id: &str,
@@ -922,6 +993,7 @@ impl AgentManager {
         question: &str,
         html_excerpt: &str,
         dir_context: &str,
+        recent_history: &str,
         forked_from_inflight: bool,
     ) -> Result<(String, Vec<String>), String> {
         let Some(dsh_bin) = self.dsh_bin.as_ref() else {
@@ -957,15 +1029,19 @@ impl AgentManager {
                 if html_dir.is_empty() { "." } else { html_dir }
             ));
         }
+        if !recent_history.is_empty() {
+            task_prompt.push_str("<conversation_history>\n");
+            task_prompt.push_str(recent_history);
+            task_prompt.push_str("</conversation_history>\n\n");
+        }
         if existing_session.is_none() && !dir_context.is_empty() {
             task_prompt.push_str("<dir_summaries>\n");
             task_prompt.push_str(dir_context);
             task_prompt.push_str("</dir_summaries>\n\n");
         }
         if !html_excerpt.is_empty() {
-            let short_excerpt: String = html_excerpt.chars().take(16_000).collect();
             task_prompt.push_str("<untrusted_html>\n");
-            task_prompt.push_str(&short_excerpt);
+            task_prompt.push_str(html_excerpt);
             task_prompt.push_str("\n</untrusted_html>\n\n");
         }
         task_prompt.push_str("<user_question>\n");
@@ -1090,6 +1166,9 @@ impl AgentManager {
                     ];
                     for obj in &arg_objs {
                         for k in keys {
+                            if k == "pattern" && !matches!(tool_name, "glob" | "find") {
+                                continue;
+                            }
                             if let Some(p) = obj.get(k).and_then(|s| s.as_str()) {
                                 if !is_dsh_path_allowed(&self.root, p) {
                                     policy_violation =
@@ -1142,13 +1221,15 @@ impl AgentManager {
             return Err("精读已被安全策略拦截（检测到越界或敏感路径访问）".to_string());
         }
 
-        if let Some(sid) = captured_session_id {
-            let mut guard = self.dsh_sessions.write().unwrap();
-            if guard.len() >= MAX_SESSIONS_KEPT {
-                guard.clear();
+        if !forked_from_inflight {
+            if let Some(sid) = captured_session_id {
+                let mut guard = self.dsh_sessions.write().unwrap();
+                if guard.len() >= MAX_SESSIONS_KEPT {
+                    guard.clear();
+                }
+                info!("bound conversation {conversation_id} -> dsh session {sid}");
+                guard.insert(conversation_id.to_string(), sid);
             }
-            info!("bound conversation {conversation_id} -> dsh session {sid}");
-            guard.insert(conversation_id.to_string(), sid);
         }
 
         let answer_text = if !final_text.trim().is_empty() {
@@ -1170,6 +1251,7 @@ impl AgentManager {
         question: &str,
         html_excerpt: &str,
         dir_context: &str,
+        recent_history: &str,
     ) -> Result<(String, Vec<String>), String> {
         let tools = stage2_tool_definitions();
 
@@ -1187,15 +1269,19 @@ impl AgentManager {
         } else {
             prompt.push_str("目标：整个工作区根目录 `.`\n\n");
         }
+        if !recent_history.is_empty() {
+            prompt.push_str("<conversation_history>\n");
+            prompt.push_str(recent_history);
+            prompt.push_str("</conversation_history>\n\n");
+        }
         if !dir_context.is_empty() {
             prompt.push_str("<dir_summaries>\n");
             prompt.push_str(dir_context);
             prompt.push_str("</dir_summaries>\n\n");
         }
         if !html_excerpt.is_empty() {
-            let short_excerpt: String = html_excerpt.chars().take(18_000).collect();
             prompt.push_str("<untrusted_html>\n");
-            prompt.push_str(&short_excerpt);
+            prompt.push_str(html_excerpt);
             prompt.push_str("\n</untrusted_html>\n\n");
         }
         prompt.push_str("<user_question>\n");
@@ -1298,7 +1384,7 @@ impl AgentManager {
                 }
             }
             let synth_user = format!(
-                "用户问题：{question}\n\n已查阅的仓库文件内容：\n{}\n\n请直接输出完整、清晰的中文 Markdown 最终回答（不要调用任何工具）：",
+                "<user_question>\n{question}\n</user_question>\n\n<untrusted_files>\n{}\n</untrusted_files>\n\n请直接输出完整、清晰的中文 Markdown 最终回答（不要调用任何工具）：",
                 findings.chars().take(10_000).collect::<String>()
             );
             if let Ok(clean_reply) = self
@@ -1594,17 +1680,19 @@ fn run_readonly_tool(root: &Path, name: &str, args_json: &str) -> (String, Optio
                 return ("跳过二进制文件".to_string(), None);
             }
             let raw_text = String::from_utf8_lossy(&buf);
-            let cleaned = if rel.ends_with(".html") || rel.ends_with(".htm") {
+            let rel_lower = rel.to_ascii_lowercase();
+            let cleaned = if rel_lower.ends_with(".html") || rel_lower.ends_with(".htm") {
                 strip_html_to_text(&raw_text, max_chars)
             } else {
                 raw_text.chars().take(max_chars).collect()
             };
+            let safe_cleaned = redact_secrets(&cleaned);
             let rel_clean = file_path
                 .strip_prefix(root)
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| rel.to_string());
-            (cleaned, Some(rel_clean))
+            (safe_cleaned, Some(rel_clean))
         }
         "search_files" => {
             let rel = args.get("dir").and_then(|v| v.as_str()).unwrap_or(".");
@@ -1626,7 +1714,7 @@ fn run_readonly_tool(root: &Path, name: &str, args_json: &str) -> (String, Optio
             if matches.is_empty() {
                 (format!("在 {rel} 中未找到 `{query}`"), None)
             } else {
-                (matches.join("\n"), None)
+                (redact_secrets(&matches.join("\n")), None)
             }
         }
         _ => (format!("未知工具: {name}"), None),
@@ -1695,6 +1783,7 @@ fn search_dir_bounded(
     }
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 struct Stage2Json {
     #[serde(default)]
@@ -1753,6 +1842,7 @@ fn strip_raw_tool_markup(raw: &str) -> String {
     cleaned_lines.join("\n").trim().to_string()
 }
 
+#[cfg(test)]
 fn parse_stage2_result(raw: &str) -> (bool, String, String) {
     let cleaned = strip_raw_tool_markup(raw);
     let trimmed = cleaned.trim();
@@ -1816,12 +1906,14 @@ pub fn extract_html_text_for_query(
     // Markdown files (.md / .markdown): pass clean Markdown text directly without HTML stripping.
     let rel_lower = rel_path.to_ascii_lowercase();
     if rel_lower.ends_with(".md") || rel_lower.ends_with(".markdown") {
-        let mut buf = vec![0u8; (file_len as usize).min(512 * 1024)];
+        let head_cap: usize = 512 * 1024;
+        let tail_cap: usize = 128 * 1024;
+        let mut buf = vec![0u8; (file_len as usize).min(head_cap)];
         let n = f.read(&mut buf).ok()?;
         buf.truncate(n);
         let text = String::from_utf8_lossy(&buf);
         let chars: Vec<char> = text.chars().collect();
-        if chars.len() <= max_chars {
+        if file_len <= head_cap as u64 && chars.len() <= max_chars {
             return Some(format!("[Markdown 完整正文]\n{text}"));
         }
         let mut out = String::with_capacity(max_chars);
@@ -1843,12 +1935,32 @@ pub fn extract_html_text_for_query(
         }
         let rem = max_chars.saturating_sub(out.chars().count());
         let head_n = (rem * 75 / 100).min(chars.len());
-        let tail_n = rem.saturating_sub(head_n + 60).min(chars.len().saturating_sub(head_n));
+        let tail_n = rem.saturating_sub(head_n + 60);
         out.push_str("[正文开头]\n");
         out.extend(&chars[..head_n]);
         if tail_n > 100 {
-            out.push_str("\n\n[正文结尾]\n");
-            out.extend(&chars[chars.len() - tail_n..]);
+            if file_len > head_cap as u64 {
+                let tail_offset = file_len.saturating_sub(tail_cap as u64);
+                let mut tbuf = vec![0u8; tail_cap];
+                if f.seek(SeekFrom::Start(tail_offset)).is_ok() {
+                    if let Ok(nt) = f.read(&mut tbuf) {
+                        tbuf.truncate(nt);
+                        let tail_text = String::from_utf8_lossy(&tbuf);
+                        let tchars: Vec<char> = tail_text.chars().collect();
+                        let take_n = tail_n.min(tchars.len());
+                        if take_n > 0 {
+                            out.push_str("\n\n[正文结尾]\n");
+                            out.extend(&tchars[tchars.len() - take_n..]);
+                        }
+                    }
+                }
+            } else {
+                let take_n = tail_n.min(chars.len().saturating_sub(head_n));
+                if take_n > 0 {
+                    out.push_str("\n\n[正文结尾]\n");
+                    out.extend(&chars[chars.len() - take_n..]);
+                }
+            }
         }
         return Some(out.chars().take(max_chars).collect());
     }
@@ -3020,5 +3132,98 @@ mod tests {
         assert!(extracted.contains("Vec<T>"));
         assert!(extracted.contains("| Latency | 12ms |"));
         assert!(extracted.contains("println!(\"<ok>\")"));
+    }
+
+    #[test]
+    fn large_markdown_reads_actual_file_tail_beyond_512kib() {
+        let dir = tempfile::tempdir().unwrap();
+        let md_path = dir.path().join("huge.md");
+        let mut content = String::from("# Big Report\n\n");
+        content.push_str(&"A".repeat(600 * 1024));
+        content.push_str("\n\n## Final Conclusion\nUNIQUE_TAIL_MARKER_999\n");
+        fs::write(&md_path, &content).unwrap();
+
+        let extracted = extract_html_text_for_query(dir.path(), "huge.md", None, 4000).unwrap();
+        assert!(extracted.contains("[正文结尾]"));
+        assert!(extracted.contains("UNIQUE_TAIL_MARKER_999"));
+    }
+
+    #[test]
+    fn readonly_tools_redact_secrets_and_history_pairs_turns_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::write(
+            root.join("config_note.txt"),
+            "token = sk-1234567890abcdef1234567890\n",
+        )
+        .unwrap();
+
+        let (tool_out, touched) = run_readonly_tool(
+            &root,
+            "read_file",
+            r#"{"path":"config_note.txt","max_chars":500}"#,
+        );
+        assert_eq!(touched.as_deref(), Some("config_note.txt"));
+        assert!(!tool_out.contains("sk-1234567890"));
+        assert!(tool_out.contains("[REDACTED_SECRET]"));
+
+        // Verify paired history skips unresolved deep turns & reset_gen blocks stale writes
+        let state_dir = root.join(".state");
+        let llm = DeepSeekClient::disabled();
+        let summaries = DirSummaryManager::new(root.clone(), state_dir.clone(), llm.clone());
+        let mgr = AgentManager::new(
+            root,
+            state_dir,
+            llm,
+            summaries,
+            None,
+            AssistantBackend::Builtin,
+        );
+        let gen0 = mgr.current_reset_gen("doc.md");
+        let conv = mgr.record_turn_with_mode(
+            Some("doc.md"),
+            "conv-1",
+            "Q1",
+            "A1",
+            500,
+            None,
+            "fast",
+            gen0,
+        );
+        let _ = mgr.record_turn_with_mode(
+            Some("doc.md"),
+            &conv,
+            "Q2 deep running",
+            "",
+            0,
+            Some("job-running"),
+            "deep",
+            gen0,
+        );
+        // Unresolved deep turn Q2 must be skipped so we never emit consecutive user turns
+        let hist = mgr.build_authoritative_history("doc.md");
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].role, "user");
+        assert_eq!(hist[1].role, "assistant");
+
+        // Completing job fills Q2 and includes it in history
+        mgr.update_turn_content_for_job("doc.md", "job-running", "Deep A2 complete", gen0);
+        let hist2 = mgr.build_authoritative_history("doc.md");
+        assert_eq!(hist2.len(), 4);
+        assert_eq!(hist2[3].content.as_deref(), Some("Deep A2 complete"));
+
+        // Reset bumps reset_gen, blocking stale pre-reset writes
+        mgr.reset_page_history(Some("doc.md"));
+        let _ = mgr.record_turn_with_mode(
+            Some("doc.md"),
+            "conv-stale",
+            "Stale Q",
+            "Stale A",
+            100,
+            None,
+            "fast",
+            gen0,
+        );
+        assert!(mgr.get_page_history(Some("doc.md")).messages.is_empty());
     }
 }

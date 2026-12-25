@@ -17,12 +17,29 @@
     htmlPath: null,
     conversationId: null,
     busy: false,
-    history: [], // [{role, content}]
+    history: [], // [{role, content, pending?}]
     activePolls: new Set(),
     restoreSeq: 0,
     activeAbort: null,
     restorePromise: null,
+    resetPromise: null,
   };
+
+  function getResolvedHistorySnapshot() {
+    const out = [];
+    for (let i = 0; i < state.history.length; i++) {
+      const cur = state.history[i];
+      if (cur.role === "user") {
+        const next = state.history[i + 1];
+        if (next && next.role === "assistant" && !next.pending && next.content) {
+          out.push({ role: "user", content: cur.content });
+          out.push({ role: "assistant", content: next.content });
+          i++;
+        }
+      }
+    }
+    return out.slice(-6);
+  }
 
   function isNearBottom() {
     if (!messagesEl) return true;
@@ -44,7 +61,6 @@
       deepBtn.textContent = "用精读重答";
       deepBtn.addEventListener("click", () => {
         if (state.busy) return;
-        setMode("deep");
         sendQuestion(originalQuestion, "deep");
       });
       metaRow.appendChild(deepBtn);
@@ -52,14 +68,15 @@
     bubbleEl.appendChild(metaRow);
   }
 
-  function renderDeepOutcome(job, bubbleEl, pushToHistory) {
+  function renderDeepOutcome(job, bubbleEl, historySlot) {
     const shouldScroll = isNearBottom();
     bubbleEl.textContent = "";
     if (job.status === "done") {
       const answer = (job.updated_answer || "").trim() || "精读已完成，但未生成有效回答，请重试。";
       bubbleEl.appendChild(renderSafeMarkdown(answer));
-      if (pushToHistory) {
-        state.history.push({ role: "assistant", content: answer });
+      if (historySlot) {
+        historySlot.content = answer;
+        historySlot.pending = false;
       }
 
       const metaRow = document.createElement("div");
@@ -74,11 +91,19 @@
       if (filesEl) bubbleEl.appendChild(filesEl);
       if (shouldScroll) scrollMessagesToBottom();
     } else if (job.status === "superseded") {
+      if (historySlot) {
+        historySlot.content = "";
+        historySlot.pending = false;
+      }
       const muted = document.createElement("div");
       muted.className = "ai-stage-meta";
       muted.textContent = job.summary_note || "精读已取消";
       bubbleEl.appendChild(muted);
     } else {
+      if (historySlot) {
+        historySlot.content = "";
+        historySlot.pending = false;
+      }
       const errBox = document.createElement("div");
       errBox.className = "ai-error";
       errBox.textContent = job.error ? `精读失败：${job.error}` : "精读未能完成，请重试。";
@@ -145,19 +170,30 @@
                 const isDeep = turn.mode === "deep" || (!turn.content && turn.job_id);
 
                 if (isDeep) {
+                  const slot = { role: "assistant", content: "", pending: true };
+                  state.history.push(slot);
                   if (turn.job && turn.job.status === "running" && turn.job_id) {
                     const row = renderDeepLoadingInto(bubble);
                     messagesEl.appendChild(bubble);
-                    pollDeepJob(turn.job_id, row, bubble);
+                    pollDeepJob(turn.job_id, row, bubble, slot);
                   } else if (turn.job) {
                     messagesEl.appendChild(bubble);
-                    renderDeepOutcome(turn.job, bubble, true);
+                    renderDeepOutcome(turn.job, bubble, slot);
                   } else if (turn.content) {
                     bubble.appendChild(renderSafeMarkdown(turn.content));
-                    state.history.push({ role: "assistant", content: turn.content });
+                    slot.content = turn.content;
+                    slot.pending = false;
                     const metaRow = document.createElement("div");
                     metaRow.className = "ai-stage-meta";
                     metaRow.textContent = "精读";
+                    bubble.appendChild(metaRow);
+                    messagesEl.appendChild(bubble);
+                  } else {
+                    slot.content = "";
+                    slot.pending = false;
+                    const metaRow = document.createElement("div");
+                    metaRow.className = "ai-stage-meta ai-stage-meta-inline";
+                    metaRow.textContent = "精读记录已过期";
                     bubble.appendChild(metaRow);
                     messagesEl.appendChild(bubble);
                   }
@@ -258,6 +294,29 @@
     return parts.join("/");
   }
 
+  const MD_ALLOWED_TAGS = [
+    "h1", "h2", "h3", "h4", "h5", "h6",
+    "p", "br", "hr", "blockquote", "pre", "code",
+    "ul", "ol", "li", "dl", "dt", "dd",
+    "table", "thead", "tbody", "tfoot", "tr", "th", "td",
+    "a", "img", "strong", "b", "em", "i", "del", "s", "sub", "sup",
+    "input", "details", "summary", "span", "div",
+  ];
+  const MD_ALLOWED_ATTR = [
+    "href", "src", "alt", "title", "type", "checked", "disabled",
+    "colspan", "rowspan", "align",
+  ];
+
+  function splitUrlParts(raw) {
+    const hashIdx = raw.indexOf("#");
+    const beforeHash = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+    const hash = hashIdx >= 0 ? raw.slice(hashIdx) : "";
+    const qIdx = beforeHash.indexOf("?");
+    const rawPath = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
+    const query = qIdx >= 0 ? beforeHash.slice(qIdx) : "";
+    return { rawPath, query, hash };
+  }
+
   function renderMarkedInto(container, text, options = {}) {
     const mdSource = String(text || "");
     const rawHtml = window.marked.parse(mdSource, {
@@ -265,9 +324,10 @@
       breaks: Boolean(options.breaks),
     });
     const cleanHtml = window.DOMPurify.sanitize(rawHtml, {
-      USE_PROFILES: { html: true },
-      FORBID_TAGS: ["style", "script", "iframe", "object", "embed", "form", "svg", "math"],
-      FORBID_ATTR: ["style"],
+      ALLOWED_TAGS: MD_ALLOWED_TAGS,
+      ALLOWED_ATTR: MD_ALLOWED_ATTR,
+      ALLOW_DATA_ATTR: false,
+      ALLOW_ARIA_ATTR: false,
     });
     container.innerHTML = cleanHtml;
 
@@ -289,27 +349,21 @@
       if (href.startsWith("#")) {
         continue;
       }
-      if (/^https?:\/\//i.test(href)) {
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        continue;
-      }
-      if (href.startsWith("/")) {
+      if (/^https?:\/\//i.test(href) || href.startsWith("/")) {
         a.target = "_blank";
         a.rel = "noopener noreferrer";
         continue;
       }
       if (/^[a-z][a-z0-9+.-]*:/i.test(href)) {
-        // Disallow unknown schemes (mailto/javascript/data/etc.)
         a.removeAttribute("href");
         continue;
       }
       if (baseRelPath) {
-        const hashIdx = href.indexOf("#");
-        const pathAndQuery = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
-        const hash = hashIdx >= 0 ? href.slice(hashIdx) : "";
-        const qIdx = pathAndQuery.indexOf("?");
-        const rawPath = qIdx >= 0 ? pathAndQuery.slice(0, qIdx) : pathAndQuery;
+        const { rawPath, query, hash } = splitUrlParts(href);
+        if (!rawPath || rawPath === "." || rawPath.endsWith("/")) {
+          a.removeAttribute("href");
+          continue;
+        }
         let decodedPath = rawPath;
         try {
           decodedPath = decodeURIComponent(rawPath);
@@ -317,9 +371,9 @@
         const resolved = resolveRelativeWorkspacePath(baseRelPath, decodedPath);
         if (resolved) {
           if (/\.(md|markdown|html|htm)$/i.test(resolved)) {
-            a.setAttribute("href", "/view/" + encodePathSegments(resolved) + hash);
+            a.setAttribute("href", "/view/" + encodePathSegments(resolved) + query + hash);
           } else {
-            a.setAttribute("href", "/files/" + encodePathSegments(resolved) + hash);
+            a.setAttribute("href", "/files/" + encodePathSegments(resolved) + query + hash);
             a.target = "_blank";
             a.rel = "noopener noreferrer";
           }
@@ -331,40 +385,64 @@
       }
     }
 
-    // Rewrite relative image paths for workspace Markdown viewer
-    if (baseRelPath) {
-      for (const img of Array.from(container.querySelectorAll("img[src]"))) {
-        const src = (img.getAttribute("src") || "").trim();
-        if (!src || /^https?:\/\//i.test(src) || src.startsWith("/") || src.startsWith("data:")) {
+    // Sanitize & rewrite image sources (strip ?/# before path resolution; block unknown schemes/traversal)
+    for (const img of Array.from(container.querySelectorAll("img[src]"))) {
+      const src = (img.getAttribute("src") || "").trim();
+      if (!src) {
+        img.removeAttribute("src");
+        continue;
+      }
+      if (/^https?:\/\//i.test(src) || src.startsWith("/") || /^data:image\/(png|jpe?g|gif|webp);base64,/i.test(src)) {
+        continue;
+      }
+      if (/^[a-z][a-z0-9+.-]*:/i.test(src)) {
+        img.removeAttribute("src");
+        continue;
+      }
+      if (baseRelPath) {
+        const { rawPath, query, hash } = splitUrlParts(src);
+        if (!rawPath || rawPath.endsWith("/")) {
+          img.removeAttribute("src");
           continue;
         }
-        let decodedSrc = src;
+        let decodedSrc = rawPath;
         try {
-          decodedSrc = decodeURIComponent(src);
+          decodedSrc = decodeURIComponent(rawPath);
         } catch (_e) {}
         const resolved = resolveRelativeWorkspacePath(baseRelPath, decodedSrc);
         if (resolved) {
-          img.setAttribute("src", "/files/" + encodePathSegments(resolved));
+          img.setAttribute("src", "/files/" + encodePathSegments(resolved) + query + hash);
+        } else {
+          img.removeAttribute("src");
         }
+      } else {
+        img.removeAttribute("src");
       }
     }
 
-    // Assign GitHub-style heading anchor IDs for in-page TOC navigation
+    // Assign unique GitHub-style heading anchor IDs for in-page TOC navigation
     if (baseRelPath) {
-      const usedIds = new Map();
+      const takenIds = new Set(["reportFrame", "markdownView", "viewerPath", "viewerRawLink", "viewerAnalyzeBtn"]);
       for (const h of Array.from(container.querySelectorAll("h1, h2, h3, h4, h5, h6"))) {
-        if (h.id) continue;
         const baseSlug = slugifyHeading(h.textContent);
         if (!baseSlug) continue;
-        const count = usedIds.get(baseSlug) || 0;
-        usedIds.set(baseSlug, count + 1);
-        h.id = count === 0 ? baseSlug : `${baseSlug}-${count}`;
+        let candidate = baseSlug;
+        let suffix = 1;
+        while (takenIds.has(candidate)) {
+          candidate = `${baseSlug}-${suffix++}`;
+        }
+        takenIds.add(candidate);
+        h.id = candidate;
       }
     }
 
-    // Disable interactive task-list checkboxes (read-only viewer)
-    for (const cb of Array.from(container.querySelectorAll('input[type="checkbox"]'))) {
-      cb.disabled = true;
+    // Only allow disabled checkboxes for task lists (strip non-checkbox inputs)
+    for (const inp of Array.from(container.querySelectorAll("input"))) {
+      if ((inp.getAttribute("type") || "").toLowerCase() === "checkbox") {
+        inp.disabled = true;
+      } else {
+        inp.remove();
+      }
     }
   }
 
@@ -580,13 +658,13 @@
       messagesEl.textContent = "";
       messagesEl.appendChild(buildWelcomeCard());
     }
-    try {
-      await fetch("/api/agent/reset", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-WHV-Request": "1" },
-        body: JSON.stringify({ html_path: state.htmlPath }),
-      });
-    } catch (_e) {}
+    const p = fetch("/api/agent/reset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-WHV-Request": "1" },
+      body: JSON.stringify({ html_path: state.htmlPath }),
+    }).catch(() => {});
+    state.resetPromise = p;
+    await p;
   }
 
   function buildWelcomeCard() {
@@ -680,7 +758,7 @@
     return details;
   }
 
-  function pollDeepJob(jobId, statusRow, bubbleEl) {
+  function pollDeepJob(jobId, statusRow, bubbleEl, historySlot) {
     const pollSeq = state.restoreSeq;
     state.activePolls.add(jobId);
     statusRow.setAttribute("data-job-running", "1");
@@ -694,6 +772,10 @@
     const finishError = (msg) => {
       if (pollSeq !== state.restoreSeq) return;
       state.activePolls.delete(jobId);
+      if (historySlot) {
+        historySlot.content = "";
+        historySlot.pending = false;
+      }
       bubbleEl.textContent = "";
       const errBox = document.createElement("div");
       errBox.className = "ai-error";
@@ -723,7 +805,7 @@
         if (job.status === "running") {
           finishError("精读等待超时，请重试或切换到速读模式。");
         } else {
-          renderDeepOutcome(job, bubbleEl, true);
+          renderDeepOutcome(job, bubbleEl, historySlot);
         }
       } catch (_err) {
         if (attempts < 120 && isStillValid()) {
@@ -746,6 +828,10 @@
     if (sendBtnEl) sendBtnEl.disabled = true;
 
     const reqSeq = state.restoreSeq;
+    if (state.resetPromise) {
+      await state.resetPromise;
+      if (reqSeq !== state.restoreSeq) return;
+    }
     if (state.restorePromise) {
       await state.restorePromise;
       if (reqSeq !== state.restoreSeq) return;
@@ -762,7 +848,7 @@
     appendUserBubble(q);
     const loadingBubble = appendLoadingBubble(mode);
 
-    const historySnapshot = state.history.slice(-6);
+    const historySnapshot = getResolvedHistorySnapshot();
     const controller = new AbortController();
     state.activeAbort = controller;
 
@@ -795,11 +881,13 @@
         state.history.push({ role: "user", content: q });
 
         if (data.mode === "deep" && data.job_id) {
+          const slot = { role: "assistant", content: "", pending: true };
+          state.history.push(slot);
           const row = renderDeepLoadingInto(loadingBubble);
-          pollDeepJob(data.job_id, row, loadingBubble);
+          pollDeepJob(data.job_id, row, loadingBubble, slot);
         } else {
           loadingBubble.appendChild(renderSafeMarkdown(data.stage1_answer));
-          state.history.push({ role: "assistant", content: data.stage1_answer });
+          state.history.push({ role: "assistant", content: data.stage1_answer, pending: false });
           appendFastFooter(loadingBubble, data.stage1_ms, q);
         }
       }
@@ -1003,15 +1091,28 @@
           const body = document.createElement("div");
           body.className = "markdown-body";
           if (hasMarkedAndPurify()) {
-            renderMarkedInto(body, mdText, {
-              breaks: false,
-              baseRelPath: relPath,
-              tableWrapClass: "md-table-wrap",
-            });
+            try {
+              renderMarkedInto(body, mdText, {
+                breaks: false,
+                baseRelPath: relPath,
+                tableWrapClass: "md-table-wrap",
+              });
+            } catch (_e) {
+              body.textContent = "";
+              body.appendChild(renderSafeMarkdown(mdText));
+            }
           } else {
             body.appendChild(renderSafeMarkdown(mdText));
           }
           mdView.appendChild(body);
+          if (window.location.hash && window.location.hash.length > 1) {
+            let targetId = window.location.hash.slice(1);
+            try {
+              targetId = decodeURIComponent(targetId);
+            } catch (_e) {}
+            const targetEl = body.querySelector(`[id="${CSS.escape(targetId)}"]`);
+            if (targetEl) targetEl.scrollIntoView();
+          }
         })
         .catch((err) => {
           mdView.textContent = "";

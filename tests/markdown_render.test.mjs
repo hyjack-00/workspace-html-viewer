@@ -58,3 +58,10 @@ test("assistant.js detects DOMPurify when exported as a function (real browser U
     /typeof\s+window\.marked\.parse\s*===\s*["']function["']/
   );
 });
+
+test("assistant.js enforces strict Markdown allowlist in DOMPurify (no class/style UI impersonation)", () => {
+  assert.doesNotMatch(assistantSrc, /USE_PROFILES\s*:\s*\{\s*html\s*:\s*true/);
+  assert.match(assistantSrc, /ALLOWED_TAGS\s*:\s*MD_ALLOWED_TAGS/);
+  assert.match(assistantSrc, /ALLOWED_ATTR\s*:\s*MD_ALLOWED_ATTR/);
+  assert.match(assistantSrc, /ALLOW_DATA_ATTR\s*:\s*false/);
+});
