@@ -1,8 +1,19 @@
 (() => {
   "use strict";
 
+  const MODE_STORAGE_KEY = "whv_ai_reading_mode";
+
+  function loadSavedMode() {
+    try {
+      return window.localStorage.getItem(MODE_STORAGE_KEY) === "deep" ? "deep" : "fast";
+    } catch (_e) {
+      return "fast";
+    }
+  }
+
   const state = {
     open: false,
+    mode: loadSavedMode(), // "fast" (速读) | "deep" (精读)
     htmlPath: null,
     conversationId: null,
     busy: false,
@@ -18,56 +29,76 @@
     return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80;
   }
 
-  function renderStage2Outcome(job, metaRow, bubbleEl, pushToHistory) {
-    const shouldScroll = isNearBottom();
-    metaRow.textContent = "";
-    if (job.status === "done") {
-      if (job.needs_update && job.updated_answer) {
-        const noteSpan = document.createElement("span");
-        noteSpan.textContent = job.summary_note
-          ? `后台核查完成：${job.summary_note}`
-          : "后台核查完成，已补充修正";
-        metaRow.appendChild(noteSpan);
+  function appendFastFooter(bubbleEl, ms, originalQuestion) {
+    const metaRow = document.createElement("div");
+    metaRow.className = "ai-stage-meta";
+    const sec = ((ms || 0) / 1000).toFixed(1);
+    const txt = document.createElement("span");
+    txt.textContent = `速读 ${sec}s`;
+    metaRow.appendChild(txt);
 
-        const card = document.createElement("div");
-        card.className = "ai-stage2-card";
-        const t = document.createElement("div");
-        t.className = "ai-stage2-title";
-        t.textContent = "后台核查补充与修正";
-        card.appendChild(t);
-        card.appendChild(renderSafeMarkdown(job.updated_answer));
-
-        const filesEl = buildFilesDetails(job.files_read);
-        if (filesEl) card.appendChild(filesEl);
-        bubbleEl.appendChild(card);
-
-        if (pushToHistory) {
-          state.history.push({
-            role: "assistant",
-            content: `[后台核查补充] ${job.updated_answer}`,
-          });
-        }
-        if (shouldScroll) scrollMessagesToBottom();
-      } else {
-        const okSpan = document.createElement("span");
-        okSpan.textContent = job.summary_note
-          ? `已核对仓库：${job.summary_note}`
-          : "已核对仓库内容，结论一致";
-        metaRow.appendChild(okSpan);
-        const filesEl = buildFilesDetails(job.files_read);
-        if (filesEl) bubbleEl.appendChild(filesEl);
-      }
-    } else if (job.status === "superseded") {
-      const muted = document.createElement("span");
-      muted.textContent = job.summary_note || "已合并到后续提问继续核查";
-      metaRow.appendChild(muted);
-    } else {
-      const muted = document.createElement("span");
-      muted.textContent = job.error
-        ? `后台核查未完成（${job.error}，已保留初步结论）`
-        : "后台核查未完成（已保留初步结论）";
-      metaRow.appendChild(muted);
+    if (originalQuestion) {
+      const deepBtn = document.createElement("button");
+      deepBtn.type = "button";
+      deepBtn.className = "ai-inline-action";
+      deepBtn.textContent = "用精读重答";
+      deepBtn.addEventListener("click", () => {
+        if (state.busy) return;
+        setMode("deep");
+        sendQuestion(originalQuestion, "deep");
+      });
+      metaRow.appendChild(deepBtn);
     }
+    bubbleEl.appendChild(metaRow);
+  }
+
+  function renderDeepOutcome(job, bubbleEl, pushToHistory) {
+    const shouldScroll = isNearBottom();
+    bubbleEl.textContent = "";
+    if (job.status === "done") {
+      const answer = (job.updated_answer || "").trim() || "精读已完成，但未生成有效回答，请重试。";
+      bubbleEl.appendChild(renderSafeMarkdown(answer));
+      if (pushToHistory) {
+        state.history.push({ role: "assistant", content: answer });
+      }
+
+      const metaRow = document.createElement("div");
+      metaRow.className = "ai-stage-meta";
+      const sec = ((job.duration_ms || 0) / 1000).toFixed(1);
+      const txt = document.createElement("span");
+      txt.textContent = `精读 ${sec}s`;
+      metaRow.appendChild(txt);
+      bubbleEl.appendChild(metaRow);
+
+      const filesEl = buildFilesDetails(job.files_read);
+      if (filesEl) bubbleEl.appendChild(filesEl);
+      if (shouldScroll) scrollMessagesToBottom();
+    } else if (job.status === "superseded") {
+      const muted = document.createElement("div");
+      muted.className = "ai-stage-meta";
+      muted.textContent = job.summary_note || "精读已取消";
+      bubbleEl.appendChild(muted);
+    } else {
+      const errBox = document.createElement("div");
+      errBox.className = "ai-error";
+      errBox.textContent = job.error ? `精读失败：${job.error}` : "精读未能完成，请重试。";
+      bubbleEl.appendChild(errBox);
+    }
+  }
+
+  function renderDeepLoadingInto(bubbleEl) {
+    bubbleEl.textContent = "";
+    const row = document.createElement("div");
+    row.className = "ai-stage-meta ai-stage-meta-inline";
+    row.setAttribute("data-job-running", "1");
+    const dot = document.createElement("span");
+    dot.className = "ai-pulse";
+    const txt = document.createElement("span");
+    txt.textContent = "精读中 · 正在查阅仓库源码与相关文档…";
+    row.appendChild(dot);
+    row.appendChild(txt);
+    bubbleEl.appendChild(row);
+    return row;
   }
 
   function abortInFlightStage1() {
@@ -102,39 +133,38 @@
           if (seq !== state.restoreSeq) return false;
           if (data && Array.isArray(data.messages) && data.messages.length > 0) {
             state.conversationId = data.conversation_id || null;
+            let lastUserQ = "";
             for (const turn of data.messages) {
               if (turn.role === "user") {
+                lastUserQ = turn.content;
                 appendUserBubble(turn.content);
                 state.history.push({ role: "user", content: turn.content });
               } else {
                 const bubble = document.createElement("div");
                 bubble.className = "ai-msg ai-msg-assistant";
-                bubble.appendChild(renderSafeMarkdown(turn.content));
-                state.history.push({ role: "assistant", content: turn.content });
+                const isDeep = turn.mode === "deep" || (!turn.content && turn.job_id);
 
-                const metaRow = document.createElement("div");
-                metaRow.className = "ai-stage-meta";
-                const sec = ((turn.stage1_ms || 0) / 1000).toFixed(1);
-
-                if (turn.job && turn.job.status === "running" && turn.job_id) {
-                  const dot = document.createElement("span");
-                  dot.className = "ai-pulse";
-                  const txt = document.createElement("span");
-                  txt.textContent = `速读 ${sec}s · 后台核对仓库中…`;
-                  metaRow.appendChild(dot);
-                  metaRow.appendChild(txt);
-                  bubble.appendChild(metaRow);
-                  messagesEl.appendChild(bubble);
-                  pollStage2(turn.job_id, metaRow, bubble);
-                } else if (turn.job) {
-                  bubble.appendChild(metaRow);
-                  messagesEl.appendChild(bubble);
-                  renderStage2Outcome(turn.job, metaRow, bubble, true);
+                if (isDeep) {
+                  if (turn.job && turn.job.status === "running" && turn.job_id) {
+                    const row = renderDeepLoadingInto(bubble);
+                    messagesEl.appendChild(bubble);
+                    pollDeepJob(turn.job_id, row, bubble);
+                  } else if (turn.job) {
+                    messagesEl.appendChild(bubble);
+                    renderDeepOutcome(turn.job, bubble, true);
+                  } else if (turn.content) {
+                    bubble.appendChild(renderSafeMarkdown(turn.content));
+                    state.history.push({ role: "assistant", content: turn.content });
+                    const metaRow = document.createElement("div");
+                    metaRow.className = "ai-stage-meta";
+                    metaRow.textContent = "精读";
+                    bubble.appendChild(metaRow);
+                    messagesEl.appendChild(bubble);
+                  }
                 } else {
-                  const txt = document.createElement("span");
-                  txt.textContent = `速读 ${sec}s`;
-                  metaRow.appendChild(txt);
-                  bubble.appendChild(metaRow);
+                  bubble.appendChild(renderSafeMarkdown(turn.content));
+                  state.history.push({ role: "assistant", content: turn.content });
+                  appendFastFooter(bubble, turn.stage1_ms, lastUserQ);
                   messagesEl.appendChild(bubble);
                 }
               }
@@ -161,6 +191,31 @@
   let messagesEl = null;
   let inputEl = null;
   let sendBtnEl = null;
+  let modeFastBtn = null;
+  let modeDeepBtn = null;
+
+  function setMode(nextMode) {
+    state.mode = nextMode === "deep" ? "deep" : "fast";
+    try {
+      window.localStorage.setItem(MODE_STORAGE_KEY, state.mode);
+    } catch (_e) {}
+    if (modeFastBtn) modeFastBtn.classList.toggle("active", state.mode === "fast");
+    if (modeDeepBtn) modeDeepBtn.classList.toggle("active", state.mode === "deep");
+    if (inputEl) {
+      inputEl.placeholder =
+        state.mode === "deep"
+          ? "精读模式（查阅仓库源码）：Enter 发送…"
+          : "速读模式（秒级直出）：Enter 发送…";
+    }
+    if (
+      messagesEl &&
+      messagesEl.children.length === 1 &&
+      messagesEl.firstElementChild.classList.contains("ai-welcome")
+    ) {
+      messagesEl.textContent = "";
+      messagesEl.appendChild(buildWelcomeCard());
+    }
+  }
 
   function encodePathSegments(relPath) {
     return relPath.split("/").map(encodeURIComponent).join("/");
@@ -540,13 +595,19 @@
 
     const title = document.createElement("div");
     title.className = "ai-welcome-title";
-    title.textContent = "速读助手";
+    title.textContent = state.mode === "deep" ? "精读模式（查阅仓库源码）" : "速读模式（秒级直出）";
     card.appendChild(title);
 
     const desc = document.createElement("div");
-    desc.textContent = state.htmlPath
-      ? "我会先快速读懂这份网页并给你简短结论，同时在后台按需核查仓库里的相关文件。"
-      : "点任意 HTML 右侧的「AI」按钮，或直接在这里提问，我会先给出简短答复并在后台核查仓库。";
+    if (state.mode === "deep") {
+      desc.textContent = state.htmlPath
+        ? "我会结合当前文档并主动只读查阅仓库相关文件，一次性给出完整、结构化的深度解答。"
+        : "我会主动查阅仓库目录与相关文档，一次性给出完整、结构化的解答。可在顶部随时切换「速读 / 精读」。";
+    } else {
+      desc.textContent = state.htmlPath
+        ? "基于当前页面内容秒级给出清晰结论；如需深入查证源码细节，可在顶部切到「精读」。"
+        : "点任意 HTML 右侧的「AI」按钮或直接提问；可在顶部手动切换「速读 / 精读」。";
+    }
     card.appendChild(desc);
 
     const chips = document.createElement("div");
@@ -583,18 +644,16 @@
     scrollMessagesToBottom();
   }
 
-  function appendLoadingBubble() {
+  function appendLoadingBubble(mode) {
     const div = document.createElement("div");
     div.className = "ai-msg ai-msg-assistant";
     const row = document.createElement("div");
-    row.className = "ai-stage-meta";
-    row.style.marginTop = "0";
-    row.style.paddingTop = "0";
-    row.style.borderTop = "0";
+    row.className = "ai-stage-meta ai-stage-meta-inline";
     const dot = document.createElement("span");
     dot.className = "ai-pulse";
     const label = document.createElement("span");
-    label.textContent = "正在快速阅读…";
+    label.textContent =
+      mode === "deep" ? "精读中 · 正在查阅仓库源码与相关文档…" : "正在快速阅读…";
     row.appendChild(dot);
     row.appendChild(label);
     div.appendChild(row);
@@ -608,7 +667,7 @@
     const details = document.createElement("details");
     details.className = "ai-files-details";
     const summary = document.createElement("summary");
-    summary.textContent = `查看后台核查的 ${files.length} 个文件`;
+    summary.textContent = `查阅了 ${files.length} 个仓库文件`;
     details.appendChild(summary);
     const ul = document.createElement("ul");
     ul.className = "ai-files-list";
@@ -621,38 +680,25 @@
     return details;
   }
 
-  function supersedeActivePollsInUi() {
-    state.activePolls.clear();
-    if (!messagesEl) return;
-    const metas = messagesEl.querySelectorAll(".ai-stage-meta[data-job-running='1']");
-    for (const meta of metas) {
-      meta.removeAttribute("data-job-running");
-      meta.textContent = "";
-      const muted = document.createElement("span");
-      muted.textContent = "已合并到后续提问继续核查";
-      meta.appendChild(muted);
-    }
-  }
-
-  function pollStage2(jobId, metaRow, bubbleEl) {
+  function pollDeepJob(jobId, statusRow, bubbleEl) {
     const pollSeq = state.restoreSeq;
     state.activePolls.add(jobId);
-    metaRow.setAttribute("data-job-running", "1");
+    statusRow.setAttribute("data-job-running", "1");
     let attempts = 0;
 
     const isStillValid = () =>
       pollSeq === state.restoreSeq &&
       state.activePolls.has(jobId) &&
-      metaRow.isConnected;
+      bubbleEl.isConnected;
 
-    const finishStale = (msg) => {
+    const finishError = (msg) => {
       if (pollSeq !== state.restoreSeq) return;
       state.activePolls.delete(jobId);
-      metaRow.removeAttribute("data-job-running");
-      metaRow.textContent = "";
-      const muted = document.createElement("span");
-      muted.textContent = msg;
-      metaRow.appendChild(muted);
+      bubbleEl.textContent = "";
+      const errBox = document.createElement("div");
+      errBox.className = "ai-error";
+      errBox.textContent = msg;
+      bubbleEl.appendChild(errBox);
     };
 
     const tick = async () => {
@@ -664,37 +710,37 @@
         });
         if (!isStillValid()) return;
         if (!res.ok) {
-          finishStale("后台核查状态已失效（已保留初步结论）");
+          finishError("精读任务状态已失效，请重新提问。");
           return;
         }
         const job = await res.json();
         if (!isStillValid()) return;
-        if (job.status === "running" && attempts < 100) {
-          setTimeout(tick, 1600);
+        if (job.status === "running" && attempts < 120) {
+          setTimeout(tick, 1400);
           return;
         }
         state.activePolls.delete(jobId);
-        metaRow.removeAttribute("data-job-running");
         if (job.status === "running") {
-          finishStale("后台核查等待超时（已保留初步结论）");
+          finishError("精读等待超时，请重试或切换到速读模式。");
         } else {
-          renderStage2Outcome(job, metaRow, bubbleEl, true);
+          renderDeepOutcome(job, bubbleEl, true);
         }
       } catch (_err) {
-        if (attempts < 100 && isStillValid()) {
-          setTimeout(tick, 2200);
+        if (attempts < 120 && isStillValid()) {
+          setTimeout(tick, 2000);
         } else if (isStillValid()) {
-          finishStale("后台核查连接中断（已保留初步结论）");
+          finishError("精读连接中断，请刷新页面查看结果或重试。");
         }
       }
     };
 
-    setTimeout(tick, 1400);
+    setTimeout(tick, 1200);
   }
 
-  async function sendQuestion(rawQuestion) {
+  async function sendQuestion(rawQuestion, forcedMode) {
     const q = String(rawQuestion || "").trim();
     if (!q || state.busy) return;
+    const mode = forcedMode === "deep" || forcedMode === "fast" ? forcedMode : state.mode;
 
     state.busy = true;
     if (sendBtnEl) sendBtnEl.disabled = true;
@@ -714,7 +760,7 @@
     }
 
     appendUserBubble(q);
-    const loadingBubble = appendLoadingBubble();
+    const loadingBubble = appendLoadingBubble(mode);
 
     const historySnapshot = state.history.slice(-6);
     const controller = new AbortController();
@@ -730,7 +776,7 @@
           html_path: state.htmlPath,
           question: q,
           history: historySnapshot,
-          enable_stage2: true,
+          mode,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -746,28 +792,15 @@
         if (data.conversation_id) {
           state.conversationId = data.conversation_id;
         }
-        loadingBubble.appendChild(renderSafeMarkdown(data.stage1_answer));
         state.history.push({ role: "user", content: q });
-        state.history.push({ role: "assistant", content: data.stage1_answer });
 
-        const metaRow = document.createElement("div");
-        metaRow.className = "ai-stage-meta";
-        const sec = ((data.stage1_ms || 0) / 1000).toFixed(1);
-
-        if (data.job_id && data.stage2_status === "running") {
-          const dot = document.createElement("span");
-          dot.className = "ai-pulse";
-          const txt = document.createElement("span");
-          txt.textContent = `速读 ${sec}s · 后台核对仓库中…`;
-          metaRow.appendChild(dot);
-          metaRow.appendChild(txt);
-          loadingBubble.appendChild(metaRow);
-          pollStage2(data.job_id, metaRow, loadingBubble);
+        if (data.mode === "deep" && data.job_id) {
+          const row = renderDeepLoadingInto(loadingBubble);
+          pollDeepJob(data.job_id, row, loadingBubble);
         } else {
-          const txt = document.createElement("span");
-          txt.textContent = `速读 ${sec}s`;
-          metaRow.appendChild(txt);
-          loadingBubble.appendChild(metaRow);
+          loadingBubble.appendChild(renderSafeMarkdown(data.stage1_answer));
+          state.history.push({ role: "assistant", content: data.stage1_answer });
+          appendFastFooter(loadingBubble, data.stage1_ms, q);
         }
       }
     } catch (err) {
@@ -812,12 +845,31 @@
     const hTitle = document.createElement("div");
     hTitle.className = "ai-header-title";
     const hText = document.createElement("span");
-    hText.textContent = "AI 速读助手";
-    const hBadge = document.createElement("span");
-    hBadge.className = "ai-header-badge";
-    hBadge.textContent = "Flash";
+    hText.textContent = "AI 助手";
+
+    const modeSwitch = document.createElement("div");
+    modeSwitch.className = "ai-mode-switch";
+    modeSwitch.setAttribute("role", "tablist");
+    modeSwitch.setAttribute("aria-label", "阅读模式");
+
+    modeFastBtn = document.createElement("button");
+    modeFastBtn.type = "button";
+    modeFastBtn.className = "ai-mode-btn";
+    modeFastBtn.textContent = "速读";
+    modeFastBtn.title = "基于当前页面秒级直出结论";
+    modeFastBtn.addEventListener("click", () => setMode("fast"));
+
+    modeDeepBtn = document.createElement("button");
+    modeDeepBtn.type = "button";
+    modeDeepBtn.className = "ai-mode-btn";
+    modeDeepBtn.textContent = "精读";
+    modeDeepBtn.title = "只读查阅仓库源码与相关文档，输出完整深度回答";
+    modeDeepBtn.addEventListener("click", () => setMode("deep"));
+
+    modeSwitch.appendChild(modeFastBtn);
+    modeSwitch.appendChild(modeDeepBtn);
     hTitle.appendChild(hText);
-    hTitle.appendChild(hBadge);
+    hTitle.appendChild(modeSwitch);
 
     const hActions = document.createElement("div");
     hActions.className = "ai-header-actions";
@@ -901,6 +953,7 @@
 
     document.body.appendChild(fabEl);
     document.body.appendChild(drawerEl);
+    setMode(state.mode);
   }
 
   function initViewerShellIfPresent() {
